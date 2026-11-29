@@ -1440,14 +1440,19 @@ mod tests {
         );
         assert!(supervisor.start().is_ok());
         log.clear();
+        clock.advance(Duration::from_secs(6));
+        let quiet = supervisor.poll(TapActivity::default(), &crate::OutputActivity::Idle);
+        assert!(matches!(quiet, PollOutcome::NoAudio { .. }), "{quiet:?}");
+
         for _ in 0..3 {
             clock.advance(Duration::from_secs(6));
             let outcome = supervisor.poll(TapActivity::default(), &crate::OutputActivity::Idle);
             assert!(
-                matches!(outcome, PollOutcome::NoAudio { .. }),
+                matches!(outcome, PollOutcome::Healthy | PollOutcome::NoAudio { .. }),
                 "{outcome:?}"
             );
         }
+        assert_eq!(supervisor.rebuilds(), 0);
         assert!(log.events().is_empty(), "{:?}", log.events());
     }
 
