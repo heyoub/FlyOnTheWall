@@ -1006,7 +1006,7 @@ mod tests {
                 Ok(())
             }
         }
-        let root = scratch_dir("review3");
+        let root = scratch_dir("review3-first-packet");
         let clock = ManualClock::new();
         let archive = stereo48();
         let mut leg = fake_leg("system", TapId::system_default(), archive, &clock);
@@ -1094,7 +1094,7 @@ mod tests {
     #[test]
     fn review3_cli_recovery_yields_while_retired_silence_is_queued()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = scratch_dir("review3");
+        let root = scratch_dir("review3-retired-silence");
         let clock = ManualClock::new();
         let archive = stereo48();
         let mut leg = fake_leg("system", TapId::system_default(), archive, &clock);
