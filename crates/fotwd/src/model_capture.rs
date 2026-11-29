@@ -103,6 +103,14 @@ struct LeasedPlatform {
     inner: Arc<dyn AudioPlatform>,
     lease: Arc<WorkLease>,
 }
+impl LeasedPlatform {
+    fn keep_watch(&self, watch: Box<dyn DeviceWatch>) -> Box<dyn DeviceWatch> {
+        Box::new(LeasedWatch {
+            _watch: watch,
+            _lease: self.lease.clone(),
+        })
+    }
+}
 pub(crate) fn lease_platform(
     inner: Arc<dyn AudioPlatform>,
     lease: Arc<WorkLease>,
@@ -146,12 +154,18 @@ impl AudioPlatform for LeasedPlatform {
         &self,
         signal: Arc<DeviceChangeSignal>,
     ) -> Result<Box<dyn DeviceWatch>, TapError> {
-        self.inner.watch_devices(signal).map(|watch| {
-            Box::new(LeasedWatch {
-                _watch: watch,
-                _lease: self.lease.clone(),
-            }) as Box<dyn DeviceWatch>
-        })
+        self.inner
+            .watch_devices(signal)
+            .map(|watch| self.keep_watch(watch))
+    }
+    fn watch_devices_for(
+        &self,
+        tap: &TapId,
+        signal: Arc<DeviceChangeSignal>,
+    ) -> Result<Box<dyn DeviceWatch>, TapError> {
+        self.inner
+            .watch_devices_for(tap, signal)
+            .map(|watch| self.keep_watch(watch))
     }
     fn output_activity(&self) -> OutputActivity {
         self.inner.output_activity()
@@ -162,6 +176,88 @@ impl AudioPlatform for LeasedPlatform {
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn an_output_change_through_the_lease_only_reaches_the_system_watcher() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Routes(Mutex<Vec<Arc<DeviceChangeSignal>>>);
+        impl AudioPlatform for Routes {
+            fn caps(&self) -> PlatformCaps {
+                PlatformCaps::default()
+            }
+            fn permission(&self, _: Permission) -> PermissionState {
+                PermissionState::NotApplicable
+            }
+            fn request_permission(
+                &self,
+                permission: Permission,
+            ) -> BoxFuture<'static, PermissionState> {
+                let state = self.permission(permission);
+                Box::pin(async move { state })
+            }
+            fn mics(&self) -> Vec<DeviceInfo> {
+                Vec::new()
+            }
+            fn capturable_apps(&self) -> Vec<AppInfo> {
+                Vec::new()
+            }
+            fn open_mic(
+                &self,
+                _: &DeviceId,
+                _: FormatRequest,
+            ) -> Result<Box<dyn AudioTap>, TapError> {
+                Err(TapError::unsupported("fixture only watches routes"))
+            }
+            fn open_system(
+                &self,
+                _: SystemScope,
+                _: FormatRequest,
+            ) -> Result<Box<dyn AudioTap>, TapError> {
+                Err(TapError::unsupported("fixture only watches routes"))
+            }
+            fn events(&self) -> mpsc::Receiver<PlatformEvent> {
+                mpsc::channel().1
+            }
+            fn watch_devices(
+                &self,
+                signal: Arc<DeviceChangeSignal>,
+            ) -> Result<Box<dyn DeviceWatch>, TapError> {
+                self.0.lock().unwrap().push(signal);
+                Ok(Box::new(()))
+            }
+            fn watch_devices_for(
+                &self,
+                tap: &TapId,
+                signal: Arc<DeviceChangeSignal>,
+            ) -> Result<Box<dyn DeviceWatch>, TapError> {
+                if tap.is_system() {
+                    return self.watch_devices(signal);
+                }
+                Ok(Box::new(()))
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let lease = Arc::new(WorkLease::capture(&root.path().join("sessions")).unwrap());
+        let routes = Arc::new(Routes::default());
+        let platform = lease_platform(routes.clone(), lease);
+        let mic = DeviceChangeSignal::new();
+        let system = DeviceChangeSignal::new();
+        let _mic_watch = platform
+            .watch_devices_for(&TapId::mic("default"), mic.clone())
+            .unwrap();
+        let _system_watch = platform
+            .watch_devices_for(&TapId::system_default(), system.clone())
+            .unwrap();
+        for listener in routes.0.lock().unwrap().iter() {
+            listener.raise(DeviceChangeKind::DefaultOutput);
+        }
+        assert!(system.take().contains(DeviceChangeKind::DefaultOutput));
+        assert!(mic.take().is_empty());
+    }
+
     struct Sink;
     impl FrameSink for Sink {
         fn on_frames(&mut self, _: &[f32], _: CaptureTimestamp, _: FrameFlags) {}
