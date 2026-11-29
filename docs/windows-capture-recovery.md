@@ -4,11 +4,16 @@ Each leg follows its own console-role default. The notification callback only
 marks the role dirty. The supervisor compares the freshly resolved default
 against the endpoint ID returned by native Start. It retains unresolved route
 changes across debounce, cooldown, and recovery. A matching ID consumes no
-attempt. Session disconnect and capture failures can independently retire a
-generation even when the endpoint ID stayed the same. An episode allows three
+attempt. Comparisons can run during cooldown and keep a resolved mismatch
+until reopening is eligible. Session disconnect and capture failures can independently retire a
+generation even when the endpoint ID stayed the same. An endpoint comparison
+also runs every 30 seconds so a failed or lost notification cannot strand the
+old route. Registration failures appear in the recording diagnostics.
+An episode allows three
 attempts, at least 15 seconds apart. A sustained ten-second run of packets
 replenishes the budget. Silent packets qualify when the watchdog has no
-evidence of a fault.
+evidence of a fault. An empty poll between batches preserves the health
+window for up to one second. A fresh batch is required to confirm health.
 
 The capture worker owns its endpoint, native clients, callback and per-leg
 lease through teardown. Start publishes endpoint and format together before
@@ -21,6 +26,12 @@ with it and no replacement starts. Native calls cannot be forcibly cancelled.
 Recovery requests Stop without waiting on the recorder thread. Reopen still
 has a bounded synchronous Start handshake. A slow handshake or ordinary
 storage stall can exhaust PCM capacity and appear as missing samples.
+The first Stop request freezes the host-clock boundary. Native activation,
+Start, startup acknowledgement, and callback admission share that boundary.
+Stop can win while native code is blocked. A late activation is released
+without starting and a late acknowledgement cannot publish a replacement
+generation. The live packet loop checks an atomic disconnect reason and
+collects delayed session details only after an invalidation.
 
 ## Timeline
 
@@ -32,6 +43,8 @@ After host time accounts for a pause, later device position consumes only the
 amount that overlaps that pause. A qualified thirty-second pause becomes a
 thirty-second span. The ten-second limit applies to legacy sinks that need a
 synchronous PCM callback fallback.
+A timestamp-error packet contributes its observed frame count. Its reported
+position and QPC stamp cannot insert a gap or reset the position baseline.
 
 At generation boundaries the recorder finishes the old format converter and
 uses the next generation's first packet to select the end of the missing
@@ -40,9 +53,9 @@ the remaining missing tail through the stop boundary. Inside a generation
 the recorder scales native spans through the same frame-count rule as the
 converter. This keeps archive PCM and manifest offsets consistent. Captured
 digital silence remains a native packet. Gap records use millisecond
-resolution. The archive keeps zero PCM for gap intervals so later bytes retain
-their offsets. Live replay still receives zero PCM for these spans to keep
-provider offsets continuous. The manifest identifies the missing intervals.
+resolution. The handoff anchors to the first observed packet in a positioned
+generation because the ring already counts a rejected prefix. The archive
+keeps zero PCM for gap intervals so later bytes retain their offsets.
 
 Zero spans occupy markers in the callback ring. The pump writes bounded
 chunks, and it can move queued real PCM to a private temporary file while
@@ -51,6 +64,10 @@ temporary file is removed on close and its read order follows the ring. General
 storage failures can still interrupt recording. The file keeps unread real PCM
 available under padding load, but its content gains the WAL's durability only
 as it reaches the archive.
+The supervisor queues startup and handoff intervals for the same bounded
+drain. An optional input that remains unavailable through a long sleep
+uses one chunk per pump turn. At the drain deadline the archive can extend
+through an accounted missing tail without running the remaining write loop.
 
 The endpoint meter supplies positive playback evidence. The keepalive
 contributes digital zero. A zero meter reading is inconclusive, including
@@ -84,13 +101,25 @@ stopped clock or unreachable call cannot establish packet content or silence.
 macOS and Linux keep their existing notification and watchdog behavior unless
 a tap advertises an endpoint ID. Their legacy rings keep counting drops as
 before. Existing format changes still finish and replace the converter.
+The shared public `PlatformCaps` type adds `endpoint_bound_system_mix`
+relative to the base branch. Downstream exhaustive struct literals need the
+field. The shared Stop boundary and bounded archive drain apply to both
+recorders. The batching allowance and periodic endpoint check apply to taps
+that return an endpoint ID.
 The Windows stop deadline, sleep/wake behavior, quiet engine and native clock
 accuracy need physical qualification. The hardware checklist is in the
 [smoke example](../crates/fotw-audio/examples/windows_smoke.rs).
-Recording startup still requires a system stream. Allowing mic-only startup
-after the system stream fails would change the recording admission policy.
+## Open product decisions
+
+- Recording startup currently requires a system stream. Allowing mic-only
+  startup after system capture fails would change the admission policy.
+- Replay currently feeds zero PCM for missing spans to preserve provider
+  offsets. The manifest records those spans. Choosing an offset-preserving
+  gap protocol that excludes the samples from replay and backfill remains open
+  under issue #121.
 
 - [Capture packet positions, flags and HRESULTs](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer)
+- [Timestamp uncertainty and discontinuity flags](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/ne-audioclient-_audclnt_bufferflags)
 - [Endpoint and session notification ordering](https://learn.microsoft.com/en-us/windows/win32/coreaudio/stream-routing-implementation-considerations)
 - [Endpoint peak meter and exclusive mode](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nn-endpointvolume-iaudiometerinformation)
 - [Session enumeration and its completeness caveat](https://learn.microsoft.com/en-us/windows/win32/api/audiopolicy/nf-audiopolicy-iaudiosessionmanager2-getsessionenumerator)

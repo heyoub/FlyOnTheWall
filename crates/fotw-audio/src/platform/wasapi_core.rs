@@ -657,7 +657,7 @@ impl PacketClock {
         // ---- device-position gaps (padding moves the expected stamp)
         let mut pad_frames = 0;
         let mut outage = false;
-        if let Some(expected) = self.expected_position {
+        if native_ok && let Some(expected) = self.expected_position {
             if meta.device_position > expected {
                 let advance = meta.device_position - expected;
                 // A device-position advance can include time already
@@ -685,7 +685,14 @@ impl PacketClock {
                 self.qpc_pad_credit = 0;
             }
         }
-        self.expected_position = meta.device_position.checked_add(u64::from(meta.frames));
+        // An uncertain packet contributes its delivered frame count, but
+        // cannot replace the last qualified device position.
+        self.expected_position = if native_ok {
+            Some(meta.device_position)
+        } else {
+            self.expected_position
+        }
+        .and_then(|position| position.checked_add(u64::from(meta.frames)));
         if (self.pad_loopback_pauses || sparse)
             && let (Some(h), Some(a)) = (device_host, self.anchor)
         {
@@ -1068,17 +1075,15 @@ impl Drop for PendingStart {
 }
 
 pub(crate) fn open_and_start<S>(
-    stop: &std::sync::atomic::AtomicBool,
+    cancelled: impl Fn() -> bool,
     open: impl FnOnce() -> Result<S, TapError>,
     start: impl FnOnce(&S) -> Result<(), TapError>,
 ) -> Result<Option<S>, TapError> {
-    use std::sync::atomic::Ordering;
-
-    if stop.load(Ordering::Acquire) {
+    if cancelled() {
         return Ok(None);
     }
     let stream = open()?;
-    if stop.load(Ordering::Acquire) {
+    if cancelled() {
         return Ok(None);
     }
     start(&stream)?;
@@ -1087,11 +1092,11 @@ pub(crate) fn open_and_start<S>(
 
 /// Delivery can begin only after the caller receives the startup result.
 pub(crate) fn accept_start<T>(
-    stop: &std::sync::atomic::AtomicBool,
+    cancelled: impl FnOnce() -> bool,
     ready: &std::sync::mpsc::SyncSender<Result<T, TapError>>,
     started: T,
 ) -> bool {
-    !stop.load(std::sync::atomic::Ordering::Acquire) && ready.send(Ok(started)).is_ok()
+    !cancelled() && ready.send(Ok(started)).is_ok()
 }
 
 // ------------------------------------------------------------ panics
@@ -2463,13 +2468,28 @@ mod tests {
         #![proptest_config(proptest::test_runner::Config::with_cases(256))]
         #[test]
         fn packet_observations_advance_one_timeline(
+            pause_periods in 3..300u64,
+            catchup_percent in 1..=100u64,
             events in proptest::collection::vec((0..4u8, 3..100u64, proptest::bool::ANY), 1..100)
         ) {
             let mut clock = PacketClock::loopback(RATE);
             let mut host = 1_000_000_000;
             let mut device = 0;
             let mut total = 0;
+            clock.map_packet(packet(device, 480, host, 0), bridge(host, host), true);
+            // Seed every sequence with a pause followed by later partial
+            // position catch-up and a distinct 10 ms loss.
+            let credit = pause_periods * 480;
+            host += (pause_periods + 1) * 10_000_000;
+            device += 480;
+            let resumed = clock.map_packet(packet(device, 480, host, 0), bridge(host, host), true);
+            proptest::prop_assert_eq!(resumed.pad_frames, credit);
+            host += 20_000_000;
+            device += 960 + credit * catchup_percent / 100;
             let mut mapped = clock.map_packet(packet(device, 480, host, 0), bridge(host, host), true);
+            proptest::prop_assert_eq!(mapped.pad_frames, 480);
+            total += 1_440 + credit;
+            proptest::prop_assert_eq!(mapped.ts.device_frames, total);
             for (kind, periods, silent) in events {
                 device += 480;
                 host += 10_000_000;
@@ -2496,7 +2516,9 @@ mod tests {
                     }
                     _ => 0,
                 };
-                mapped = clock.map_packet(packet(device, 480, host, flags), bridge(host, host), true);
+                // Bad positions must contribute only the packet's frame count.
+                let observed = if kind == 1 { device + periods * 480 } else { device };
+                mapped = clock.map_packet(packet(observed, 480, host, flags), bridge(host, host), true);
                 proptest::prop_assert!(!mapped.outage);
                 proptest::prop_assert_eq!(mapped.flags.contains(FrameFlags::SILENT), silent);
                 proptest::prop_assert_eq!(mapped.pad_frames, missing);
@@ -2505,6 +2527,33 @@ mod tests {
                 proptest::prop_assert_eq!(clock.delivered(), total + 480);
             }
         }
+    }
+
+    #[test]
+    fn uncertain_position_cannot_insert_or_poison_a_gap() {
+        let mut clock = PacketClock::loopback(RATE);
+        let mut results = Vec::new();
+        for (position, time, flags) in [
+            (0, 1_000_000_000, 0),
+            (48_480, 1_010_000_000, AUDCLNT_TIMESTAMP_ERROR),
+            (960, 1_020_000_000, 0),
+        ] {
+            results.push(clock.map_packet(
+                packet(position, 480, time, flags),
+                bridge(time, time),
+                true,
+            ));
+        }
+        assert_eq!(
+            results.iter().map(|packet| packet.pad_frames).sum::<u64>(),
+            0
+        );
+        assert_eq!(clock.delivered(), 1_440);
+        assert!(
+            !results
+                .last()
+                .is_some_and(|packet| packet.flags.contains(FrameFlags::TIMESTAMP_ERROR))
+        );
     }
 
     #[test]
@@ -2810,7 +2859,7 @@ mod tests {
                     return;
                 };
                 let stream = open_and_start(
-                    stop,
+                    || stop.load(Ordering::Acquire),
                     || {
                         opening
                             .send(())
@@ -2857,7 +2906,6 @@ mod tests {
 
     #[test]
     fn a_native_start_that_finishes_after_the_timeout_is_never_accepted() {
-        use std::sync::atomic::AtomicBool;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -2870,10 +2918,30 @@ mod tests {
         // Even if the worker passed its stop check before the timeout, the
         // readiness rendezvous fails once the caller has stopped waiting.
         assert!(!accept_start(
-            &AtomicBool::new(false),
+            || false,
             &ready,
             StreamFormat::new(RATE, 2, SampleFormat::F32),
         ));
+    }
+
+    #[test]
+    fn recording_stop_during_activation_skips_native_start() -> Result<(), TapError> {
+        let stop = crate::clock::CaptureStop::default();
+        let started = std::cell::Cell::new(false);
+        let opened = open_and_start(
+            || stop.requested_at().is_some(),
+            || {
+                stop.request_at(10);
+                Ok(())
+            },
+            |()| {
+                started.set(true);
+                Ok(())
+            },
+        )?;
+        assert_eq!(opened, None);
+        assert!(!started.get());
+        Ok(())
     }
 
     #[test]

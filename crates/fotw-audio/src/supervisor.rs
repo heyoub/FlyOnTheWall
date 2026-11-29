@@ -81,12 +81,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::clock::Clock;
+use crate::clock::{CaptureStop, Clock};
 use crate::device_change::{Debounce, DeviceChangeKind, DeviceChangeSignal, DeviceChanges};
 use crate::error::{CleanupState, TapError};
 use crate::format::StreamFormat;
 use crate::frames::{CaptureTimestamp, FrameFlags, FrameSink};
-use crate::ids::TapId;
+use crate::ids::{DeviceId, TapId};
 use crate::tap::{AudioPlatform, AudioTap, DeviceWatch};
 use crate::watchdog::{Fault, OutputProbe, TapActivity, Verdict, Watchdog, WatchdogConfig};
 
@@ -546,40 +546,43 @@ type SinkFn = Box<dyn FnMut() -> Box<dyn FrameSink> + Send>;
 // can never fault its replacement. MAX denotes no fault; the first timestamp
 // is kept so delayed polling and retry spacing do not shorten the gap.
 const NO_CALLBACK_FAULT: u64 = u64::MAX;
+// Reconcile even without a listener. Notifications are the fast path.
+const ENDPOINT_CHECK_NS: u64 = 30_000_000_000;
 struct FaultObservingSink {
     inner: Box<dyn FrameSink>,
     fault: Arc<AtomicU64>,
     worker_error: Arc<Mutex<Option<String>>>,
     active: Arc<AtomicBool>,
     clock: Arc<dyn Clock>,
+    stop: CaptureStop,
 }
 impl FrameSink for FaultObservingSink {
+    fn is_cancelled(&self) -> bool {
+        !self.active.load(Ordering::Acquire) || self.stop.requested_at().is_some()
+    }
+
     fn accepts_missing_audio(&self) -> bool {
         self.inner.accepts_missing_audio()
     }
 
     fn on_missing_audio(&mut self, samples: u64) {
-        if self.active.load(Ordering::Acquire)
-            && self.fault.load(Ordering::Acquire) == NO_CALLBACK_FAULT
-        {
+        if !self.is_cancelled() && self.fault.load(Ordering::Acquire) == NO_CALLBACK_FAULT {
             self.inner.on_missing_audio(samples);
         }
     }
     fn on_frames(&mut self, pcm: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
-        if self.active.load(Ordering::Acquire)
-            && self.fault.load(Ordering::Acquire) == NO_CALLBACK_FAULT
-        {
+        if !self.is_cancelled() && self.fault.load(Ordering::Acquire) == NO_CALLBACK_FAULT {
             self.inner.on_frames(pcm, ts, flags);
         }
     }
     fn on_silence_gap(&mut self, samples: u64) -> bool {
-        !self.active.load(Ordering::Acquire)
+        self.is_cancelled()
             || self.fault.load(Ordering::Acquire) != NO_CALLBACK_FAULT
             || self.inner.on_silence_gap(samples)
     }
 
     fn on_error(&mut self, error: TapError) {
-        if !self.active.load(Ordering::Acquire) {
+        if self.is_cancelled() {
             return;
         }
         let worker_stopped = if let TapError::CaptureWorkerStopped(message) = &error {
@@ -646,6 +649,7 @@ enum State {
 /// 250 ms in practice. It does not sleep or spawn, but native open/start/stop
 /// operations are currently synchronous and may block the polling thread.
 pub struct CaptureSupervisor {
+    stop: CaptureStop,
     config: SupervisorConfig,
     clock: Arc<dyn Clock>,
     open: OpenFn,
@@ -660,10 +664,12 @@ pub struct CaptureSupervisor {
     debounce: Debounce,
     pending_changes: DeviceChanges,
     reconciles_endpoint: bool,
+    desired_endpoint: Option<DeviceId>,
     state: State,
     events: Vec<HealthEvent>,
     rebuilds: u32,
     last_rebuild_ns: Option<u64>,
+    next_endpoint_check_ns: u64,
     last_attempt_ns: Option<u64>,
     episode_attempts: u32,
     retry_requested: bool,
@@ -710,6 +716,7 @@ impl CaptureSupervisor {
             config.device_change_debounce_ceiling,
         );
         Self {
+            stop: CaptureStop::default(),
             config,
             clock,
             open: Box::new(open),
@@ -724,10 +731,12 @@ impl CaptureSupervisor {
             debounce,
             pending_changes: DeviceChanges::empty(),
             reconciles_endpoint: false,
+            desired_endpoint: None,
             state: State::Idle,
             events: Vec::new(),
             rebuilds: 0,
             last_rebuild_ns: None,
+            next_endpoint_check_ns: 0,
             last_attempt_ns: None,
             episode_attempts: 0,
             retry_requested: false,
@@ -741,6 +750,16 @@ impl CaptureSupervisor {
         }
     }
 
+    /// Attach the recording owner's Stop boundary before starting this leg.
+    pub fn set_stop(&mut self, stop: CaptureStop) {
+        self.stop = stop;
+    }
+
+    /// The recording's original Stop instant, even during native setup.
+    pub fn stop_requested_at(&self) -> Option<u64> {
+        self.stop.requested_at()
+    }
+
     fn observing_sink(&mut self) -> Box<dyn FrameSink> {
         self.retire_callbacks();
         self.callback_active = Arc::new(AtomicBool::new(true));
@@ -752,6 +771,7 @@ impl CaptureSupervisor {
             worker_error: Arc::clone(&self.worker_error),
             active: Arc::clone(&self.callback_active),
             clock: Arc::clone(&self.clock),
+            stop: self.stop.clone(),
         })
     }
 
@@ -772,8 +792,22 @@ impl CaptureSupervisor {
     }
 
     fn open_started(&mut self) -> Result<(Box<dyn AudioTap>, StreamFormat), TapError> {
+        if self.stop_requested_at().is_some() {
+            return Err(TapError::platform("capture start cancelled"));
+        }
         let mut tap = (self.open)().inspect_err(|error| self.remember_cleanup(error))?;
+        if self.stop_requested_at().is_some() {
+            return Err(TapError::platform("capture start cancelled"));
+        }
         match self.start_observed(&mut *tap) {
+            Ok(_) if self.stop_requested_at().is_some() => {
+                self.retire_callbacks();
+                if let Err(error) = tap.request_stop() {
+                    self.remember_cleanup(&error);
+                }
+                self.retain_cleanup(tap);
+                Err(TapError::platform("capture start cancelled"))
+            }
             Ok(format) => Ok((tap, format)),
             Err(error) => {
                 self.retain_cleanup(tap);
@@ -880,6 +914,7 @@ impl CaptureSupervisor {
         let (tap, format) = self.open_started()?;
         let now = self.clock.now_ns();
         self.reconciles_endpoint |= tap.endpoint_id().is_some();
+        self.next_endpoint_check_ns = now.saturating_add(ENDPOINT_CHECK_NS);
         self.tap = Some(tap);
         self.format = Some(format);
         self.watchdog.arm(now);
@@ -971,6 +1006,7 @@ impl CaptureSupervisor {
         self.state = State::Idle;
         self.debounce.clear();
         self.pending_changes = DeviceChanges::empty();
+        self.desired_endpoint = None;
         self.retry_requested = false;
         // Detach notifications retained by a previous session generation.
         self.signal = DeviceChangeSignal::new();
@@ -1005,6 +1041,7 @@ impl CaptureSupervisor {
         self.state = State::Idle;
         self.debounce.clear();
         self.pending_changes = DeviceChanges::empty();
+        self.desired_endpoint = None;
         self.retry_requested = false;
         // Detach notifications retained by a previous session generation.
         self.signal = DeviceChangeSignal::new();
@@ -1113,7 +1150,7 @@ impl CaptureSupervisor {
     /// is rendering output, and is consulted only when it is needed.
     pub fn poll(&mut self, activity: TapActivity, probe: &impl OutputProbe) -> PollOutcome {
         let now = self.clock.now_ns();
-        if matches!(self.state, State::Idle) {
+        if matches!(self.state, State::Idle) || self.stop_requested_at().is_some() {
             return PollOutcome::Stopped;
         }
         self.update_cleanup();
@@ -1298,53 +1335,33 @@ impl CaptureSupervisor {
         let too_soon = self.last_rebuild_ns.is_some_and(|last| {
             now.saturating_sub(last) < self.config.min_rebuild_interval.as_nanos() as u64
         });
-        let defer_route = too_soon
+        let paused = quarantined && !stable;
+        if self.reconciles_endpoint
             && self.config.rebuild_on_device_change
-            && (!quarantined || stable)
-            && self.uses_endpoint_timeline()
+            && self.pending_changes.kinds().into_iter().all(|kind| {
+                matches!(
+                    kind,
+                    DeviceChangeKind::DefaultInput
+                        | DeviceChangeKind::DefaultOutput
+                        | DeviceChangeKind::DeviceList
+                )
+            })
+        {
+            if let Some(outcome) = self.reconcile_endpoint(now, !too_soon && !paused) {
+                return outcome;
+            }
+        } else if !(too_soon
+            && self.config.rebuild_on_device_change
+            && !paused
+            && self.config.endpoint_bound_system_mix
             && (self
                 .pending_changes
                 .contains(DeviceChangeKind::DefaultOutput)
                 || self
                     .pending_changes
-                    .contains(DeviceChangeKind::DefaultInput)
-                || (self.reconciles_endpoint
-                    && self.pending_changes.contains(DeviceChangeKind::DeviceList)));
-        if !defer_route && self.debounce.poll(now) {
-            if let Some(tap) = self.tap.as_ref()
-                && let Some(actual) = tap.endpoint_id()
-                && self.config.rebuild_on_device_change
-                && self.pending_changes.kinds().into_iter().all(|kind| {
-                    matches!(
-                        kind,
-                        DeviceChangeKind::DefaultInput
-                            | DeviceChangeKind::DefaultOutput
-                            | DeviceChangeKind::DeviceList
-                    )
-                })
-            {
-                match tap.resolve_default_endpoint() {
-                    Ok(Some(desired)) if &desired == actual => {
-                        self.pending_changes = DeviceChanges::empty();
-                    }
-                    Ok(Some(_)) if !quarantined || stable => {
-                        self.events.push(HealthEvent::DeviceChanged {
-                            tap: self.config.id.clone(),
-                            changes: self.pending_changes,
-                            rebuilt: true,
-                        });
-                        return self.begin_recovery(now, None, now, GapReason::DeviceChanged);
-                    }
-                    _ => {
-                        self.debounce.signal(now);
-                        return if quarantined && !stable {
-                            PollOutcome::Abandoned
-                        } else {
-                            PollOutcome::Waiting
-                        };
-                    }
-                }
-            }
+                    .contains(DeviceChangeKind::DefaultInput)))
+            && self.debounce.poll(now)
+        {
             let changes = std::mem::replace(&mut self.pending_changes, DeviceChanges::empty());
             if !changes.is_empty() && quarantined && !stable {
                 self.events.push(HealthEvent::DeviceChanged {
@@ -1421,23 +1438,74 @@ impl CaptureSupervisor {
         }
     }
 
+    fn reconcile_endpoint(&mut self, now: u64, may_reopen: bool) -> Option<PollOutcome> {
+        if now >= self.next_endpoint_check_ns && !self.debounce.is_pending() {
+            self.pending_changes = self.pending_changes.with(DeviceChangeKind::DeviceList);
+            self.debounce.signal(now);
+        }
+
+        // Refresh a known mismatch before using the budget. The default may
+        // have returned to the running endpoint while the attempt was delayed.
+        let dirty = self.debounce.poll(now);
+        let ready = may_reopen && !self.debounce.is_pending();
+        if !(dirty || ready && self.desired_endpoint.is_some()) {
+            return None;
+        }
+
+        let tap = self.tap.as_ref()?;
+        let actual = tap.endpoint_id()?;
+        self.next_endpoint_check_ns = now.saturating_add(ENDPOINT_CHECK_NS);
+        self.desired_endpoint = match tap.resolve_default_endpoint() {
+            Ok(Some(desired)) if &desired != actual => Some(desired),
+            Ok(Some(_)) => {
+                self.pending_changes = DeviceChanges::empty();
+                None
+            }
+            // Unknown default. Keep the notification context and wait for
+            // another notification or the next periodic comparison.
+            _ => None,
+        };
+        if ready && self.desired_endpoint.is_some() {
+            self.events.push(HealthEvent::DeviceChanged {
+                tap: self.config.id.clone(),
+                changes: self.pending_changes,
+                rebuilt: true,
+            });
+            return Some(self.begin_recovery(now, None, now, GapReason::DeviceChanged));
+        }
+        None
+    }
+
     /// Require actual frame and buffer progress on successive observations.
     /// Polls separated by a starvation timeout cannot prove continuous health;
     /// neither can empty callbacks, counter resets, silence without any audible
     /// evidence since arming, or elapsed wall time alone.
     fn observe_delivery(&mut self, now: u64, activity: TapActivity, verdict: Verdict) -> bool {
+        let endpoint_bound = self.reconciles_endpoint;
+        let timeout = self.config.watchdog.no_buffer_timeout.as_nanos() as u64;
+        // An empty poll between batches is neutral within the progress window.
+        // Only an actual batch can advance or confirm the healthy timer.
+        let progress_window = if endpoint_bound {
+            timeout.min(1_000_000_000)
+        } else {
+            timeout
+        };
+        if endpoint_bound
+            && !matches!(verdict, Verdict::Faulted(_))
+            && self.previous_delivery.is_some_and(|(then, before)| {
+                before == activity && now.saturating_sub(then) < progress_window
+            })
+        {
+            return false;
+        }
         let previous = self.previous_delivery.replace((now, activity));
         let advancing = previous.is_some_and(|(then, before)| {
             now >= then
-                && now - then < self.config.watchdog.no_buffer_timeout.as_nanos() as u64
+                && now - then < progress_window
                 && activity.frames > before.frames
                 && activity.buffers > before.buffers
                 && activity.silent_buffers >= before.silent_buffers
         });
-        let endpoint_bound = self
-            .tap
-            .as_ref()
-            .is_some_and(|tap| tap.endpoint_id().is_some());
         let delivery_healthy = if endpoint_bound {
             !matches!(verdict, Verdict::Faulted(_))
         } else {
@@ -1513,6 +1581,10 @@ impl CaptureSupervisor {
 
         let (tap, format) = match started {
             Ok(pair) => pair,
+            Err(_) if self.stop_requested_at().is_some() => {
+                self.state = State::Recovering(recovery);
+                return PollOutcome::Stopped;
+            }
             Err(e) => {
                 recovery.last_error = e.to_string();
                 if (self.cleanup_blocked.is_some() && self.cleanup_tap.is_none())
@@ -1552,7 +1624,13 @@ impl CaptureSupervisor {
             reason: recovery.reason,
         });
 
+        let satisfies_default = self
+            .desired_endpoint
+            .as_ref()
+            .zip(tap.endpoint_id())
+            .is_some_and(|(desired, actual)| desired == actual);
         self.reconciles_endpoint |= tap.endpoint_id().is_some();
+        self.next_endpoint_check_ns = now.saturating_add(ENDPOINT_CHECK_NS);
         self.tap = Some(tap);
         self.format = Some(format);
         self.rebuilds += 1;
@@ -1562,10 +1640,14 @@ impl CaptureSupervisor {
         self.healthy_since_ns = None;
         self.previous_delivery = None;
         self.debounce.clear();
-        if self.reconciles_endpoint && self.changes_require_check(self.pending_changes) {
+        if !satisfies_default
+            && self.reconciles_endpoint
+            && self.changes_require_check(self.pending_changes)
+        {
             self.debounce.signal(now);
         } else {
             self.pending_changes = DeviceChanges::empty();
+            self.desired_endpoint = None;
         }
         self.no_audio_notified = false;
         self.state = State::Running;

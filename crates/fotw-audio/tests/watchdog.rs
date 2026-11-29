@@ -1841,6 +1841,66 @@ struct EndpointTap {
     desired: Arc<AtomicUsize>,
 }
 
+#[test]
+fn endpoint_delivery_confirms_when_packets_arrive_in_batches() {
+    let clock = ManualClock::new();
+    let mut supervisor = CaptureSupervisor::new(
+        SupervisorConfig::default(),
+        clock.clone(),
+        || {
+            Ok(Box::new(EndpointTap::open(
+                TapId::mic("default"),
+                Arc::new(AtomicUsize::new(0)),
+            )))
+        },
+        || SinkHandle::new().sink(),
+    );
+    supervisor.start().unwrap();
+    for poll in 0..=120 {
+        let packets = poll / 2;
+        supervisor.poll(
+            TapActivity::new(packets, 0, packets * 960),
+            &OutputActivity::Unknown,
+        );
+        clock.advance(Duration::from_millis(100));
+    }
+    assert_eq!(
+        supervisor.recovery_status().state,
+        fotw_audio::supervisor::DeliveryState::Healthy
+    );
+}
+
+#[test]
+fn endpoint_reconciliation_does_not_require_a_notification() {
+    let clock = ManualClock::new();
+    let desired = Arc::new(AtomicUsize::new(0));
+    let factory = desired.clone();
+    let mut supervisor = CaptureSupervisor::new(
+        SupervisorConfig {
+            watchdog: silent_when_idle_config(),
+            ..SupervisorConfig::default()
+        },
+        clock.clone(),
+        move || {
+            Ok(Box::new(EndpointTap::open(
+                TapId::system_default(),
+                factory.clone(),
+            )))
+        },
+        || SinkHandle::new().sink(),
+    );
+    supervisor.start().unwrap();
+    desired.store(1, Ordering::Relaxed);
+    for poll in 1..=80 {
+        clock.advance(Duration::from_millis(500));
+        supervisor.poll(
+            TapActivity::new(poll, poll, poll * 480),
+            &OutputActivity::Idle,
+        );
+    }
+    assert_eq!(supervisor.rebuilds(), 1);
+}
+
 impl EndpointTap {
     fn open(id: TapId, desired: Arc<AtomicUsize>) -> Self {
         Self {
@@ -1881,7 +1941,10 @@ proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(256))]
     #[test]
     fn independently_reconciles_each_leg(
-        batches in proptest::collection::vec(proptest::collection::vec((0..2usize, 0..4usize), 1..12), 1..12)
+        first in (1..5usize, 1..5usize),
+        changes in (1..5usize, 1..5usize),
+        cooldown_ticks in 0..27u64,
+        mic_first in proptest::bool::ANY
     ) {
         let clock = ManualClock::new();
         let desired = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
@@ -1909,18 +1972,27 @@ proptest::proptest! {
         for supervisor in &mut supervisors {
             proptest::prop_assert!(supervisor.start().is_ok());
         }
+        let opening_route = [first.0, first.1];
+        let final_route = [first.0 + changes.0, first.1 + changes.1];
+        let order = if mic_first { [0, 1] } else { [1, 0] };
         let mut ticks = 0;
-        for batch in batches {
-            let before = actual.each_ref().map(|route| route.load(Ordering::Relaxed));
-            let rebuilds = supervisors.each_ref().map(CaptureSupervisor::rebuilds);
-            for (index, endpoint) in batch {
-                desired[index].store(endpoint, Ordering::Relaxed);
+        for (next, ticks_before_change) in [(opening_route, 0), (final_route, cooldown_ticks)] {
+            for _ in 0..ticks_before_change {
+                clock.advance(Duration::from_millis(500));
+                ticks += 1;
+                for supervisor in &mut supervisors {
+                    supervisor.poll(TapActivity::new(ticks, ticks, ticks), &OutputActivity::Idle);
+                }
+            }
+            for index in order {
+                desired[index].store(next[index], Ordering::Relaxed);
                 supervisors[index].signal().raise(kinds[index]);
                 for supervisor in &mut supervisors {
                     supervisor.poll(TapActivity::new(ticks, ticks, ticks), &OutputActivity::Idle);
                 }
             }
-            for _ in 0..32 {
+            let end_tick = if next == opening_route { 1 } else { 33 };
+            while ticks < end_tick {
                 clock.advance(Duration::from_millis(500));
                 ticks += 1;
                 for supervisor in &mut supervisors {
@@ -1928,9 +2000,8 @@ proptest::proptest! {
                 }
             }
             for index in 0..2 {
-                let want = desired[index].load(Ordering::Relaxed);
-                proptest::prop_assert_eq!(actual[index].load(Ordering::Relaxed), want);
-                proptest::prop_assert_eq!(supervisors[index].rebuilds() - rebuilds[index], u32::from(before[index] != want));
+                proptest::prop_assert_eq!(actual[index].load(Ordering::Relaxed), next[index]);
+                proptest::prop_assert_eq!(supervisors[index].rebuilds(), if next == opening_route { 1 } else { 2 });
             }
         }
     }

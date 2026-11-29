@@ -76,10 +76,12 @@ struct ClockMailbox {
 }
 
 impl ClockMailbox {
-    fn publish(&self, observation: CaptureObservation) {
-        // Keep the first admitted stamp for a recovery handoff even if the
-        // latest observation has already advanced. Zero encodes absence.
-        if observation.sample_count != 0 && self.first_host_ns.load(Ordering::Relaxed) == 0 {
+    fn publish(&self, observation: CaptureObservation, positioned: bool) {
+        // Positioned rings already account for rejected packets. Their
+        // first observed stamp anchors that prefix as well as admitted PCM.
+        if (positioned || observation.sample_count != 0)
+            && self.first_host_ns.load(Ordering::Relaxed) == 0
+        {
             self.first_host_ns
                 .store(observation.host_ns.saturating_add(1), Ordering::Release);
         }
@@ -300,6 +302,9 @@ impl RingProducer {
             0
         };
         if !block.is_empty() {
+            if self.positioned && sample_count == 0 {
+                self.push_missing_audio(block.len() as u64);
+            }
             self.clock_sequence = self.clock_sequence.wrapping_add(1);
             // FrameFlags' stable WASAPI-compatible bits: discontinuity=2,
             // timestamp error=4. SILENT=1 is not a timing fault. Keep the seam's
@@ -307,19 +312,19 @@ impl RingProducer {
             if flags & 0b110 != 0 {
                 self.timing_faults = self.timing_faults.saturating_add(1);
             }
-            self.clock.publish(CaptureObservation {
-                sequence: self.clock_sequence,
-                sample_start,
-                sample_count,
-                device_frames,
-                host_ns,
-                flags,
-                dropped_samples: self.dropped_frames(),
-                timing_faults: self.timing_faults,
-            });
-            if self.positioned && sample_count == 0 {
-                self.push_missing_audio(block.len() as u64);
-            }
+            self.clock.publish(
+                CaptureObservation {
+                    sequence: self.clock_sequence,
+                    sample_start,
+                    sample_count,
+                    device_frames,
+                    host_ns,
+                    flags,
+                    dropped_samples: self.dropped_frames(),
+                    timing_faults: self.timing_faults,
+                },
+                self.positioned,
+            );
         }
         sample_count
     }
@@ -378,7 +383,7 @@ impl RingConsumer {
     pub fn capture_observation(&self) -> Option<CaptureObservation> {
         self.clock.read()
     }
-    /// Host stamp of the first nonempty callback admitted to this generation.
+    /// Host stamp at the start of the generation's accounted timeline.
     #[must_use]
     pub fn first_capture_host_ns(&self) -> Option<u64> {
         self.clock

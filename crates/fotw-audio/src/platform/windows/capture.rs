@@ -410,10 +410,11 @@ impl Job {
                 return;
             }
         };
+        let cancelled = || self.stop.load(Ordering::Acquire) || self.sink.is_cancelled();
         let mut stream = match wasapi_core::open_and_start(
-            &self.stop,
+            cancelled,
             || Stream::open(&self.leg, &self.id),
-            |stream| stream.start(&self.id, &self.stop),
+            |stream| stream.start(&self.id, cancelled),
         ) {
             Ok(Some(s)) => s,
             Ok(None) => return,
@@ -423,7 +424,7 @@ impl Job {
             }
         };
         if !wasapi_core::accept_start(
-            &self.stop,
+            cancelled,
             &self.ready,
             (stream.format, stream.endpoint.clone()),
         ) {
@@ -787,14 +788,14 @@ impl Stream {
         })
     }
 
-    fn start(&self, tap: &TapId, stop: &AtomicBool) -> Result<(), TapError> {
+    fn start(&self, tap: &TapId, cancelled: impl Fn() -> bool) -> Result<(), TapError> {
         // The deadline may pass between either final stop load and its native
         // call, or while the call runs. The caller can request cancellation
         // but cannot revoke a call at that boundary. The worker stops any
         // started clients without delivering samples unless startup was
         // accepted. A native call that never returns keeps the slot reserved
         // for this leg until process exit.
-        if stop.load(Ordering::Acquire) {
+        if cancelled() {
             return Ok(());
         }
         if let Some(k) = &self.keepalive {
@@ -803,7 +804,7 @@ impl Stream {
                 wasapi_core::open_error(code(&e), "system audio keepalive start", tap, None)
             })?;
         }
-        if stop.load(Ordering::Acquire) {
+        if cancelled() {
             return Ok(());
         }
         // SAFETY: plain COM call on an initialised client.
@@ -825,12 +826,16 @@ impl Stream {
     fn disconnect_reason(&self) -> DisconnectReason {
         let deadline = Instant::now() + Duration::from_millis(100);
         loop {
-            let r = DisconnectReason::from_u8(self.reason.load(Ordering::Acquire));
+            let r = self.signalled_disconnect();
             if r != DisconnectReason::None || self.session.is_none() || Instant::now() >= deadline {
                 return r;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn signalled_disconnect(&self) -> DisconnectReason {
+        DisconnectReason::from_u8(self.reason.load(Ordering::Acquire))
     }
 
     fn bridge() -> ClockBridge {
@@ -847,10 +852,10 @@ impl Stream {
     fn run(&mut self, sink: &mut dyn FrameSink, stop: &AtomicBool, c: &CaptureCounters) -> Exit {
         let mut skip_wait = false;
         loop {
-            if stop.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire) || sink.is_cancelled() {
                 return Exit::Stopped;
             }
-            if self.disconnect_reason() != DisconnectReason::None {
+            if self.signalled_disconnect() != DisconnectReason::None {
                 return Exit::Invalidated;
             }
             if !skip_wait {
@@ -878,6 +883,9 @@ impl Stream {
             let bridge = Self::bridge();
             let mut read = 0;
             loop {
+                if stop.load(Ordering::Acquire) || sink.is_cancelled() {
+                    return Exit::Stopped;
+                }
                 if read == MAX_PACKETS_PER_WAKE {
                     // More may be queued; go round without waiting.
                     skip_wait = true;

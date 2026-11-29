@@ -132,6 +132,10 @@ struct LeasedSink {
     _lease: Arc<WorkLease>,
 }
 impl FrameSink for LeasedSink {
+    fn is_cancelled(&self) -> bool {
+        self.sink.is_cancelled()
+    }
+
     fn on_frames(&mut self, pcm: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
         self.sink.on_frames(pcm, ts, flags);
     }

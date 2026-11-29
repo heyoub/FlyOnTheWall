@@ -616,19 +616,11 @@ impl SessionWal {
         if samples == 0 {
             return Ok(0);
         }
-        let (name, writer, count) = match source {
-            ReplaySource::System => ("system", &mut self.system, &mut self.samples_written[0]),
-            ReplaySource::Mic => ("mic", &mut self.mic, &mut self.samples_written[1]),
+        let name = match source {
+            ReplaySource::System => "system",
+            ReplaySource::Mic => "mic",
         };
-        let new_count = count
-            .checked_add(samples)
-            .ok_or_else(|| std::io::Error::other("track sample count overflow"))?;
-        let file_len = new_count
-            .checked_mul(2)
-            .ok_or_else(|| std::io::Error::other("track byte count overflow"))?;
-        writer.flush()?;
-        writer.get_ref().set_len(file_len)?;
-        *count = new_count;
+        self.write_silence_tail(source, samples)?;
         let start_ms = start_ns.saturating_sub(epoch_ns) / 1_000_000;
         let end_ms = stop_ns.saturating_sub(epoch_ns) / 1_000_000;
         let covered_end = self
@@ -649,6 +641,34 @@ impl SessionWal {
             self.mark_gap(start_ms, end_ms, format!("{name}:capture-tail"))?;
         }
         Ok(samples)
+    }
+
+    /// Extend a finalized track through already-accounted missing samples.
+    /// Use at the drain deadline, when no later PCM will be appended.
+    pub fn write_silence_tail(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        samples: u64,
+    ) -> std::io::Result<()> {
+        use crate::replay::ReplaySource;
+
+        if samples == 0 {
+            return Ok(());
+        }
+        let (writer, count) = match source {
+            ReplaySource::System => (&mut self.system, &mut self.samples_written[0]),
+            ReplaySource::Mic => (&mut self.mic, &mut self.samples_written[1]),
+        };
+        let new_count = count
+            .checked_add(samples)
+            .ok_or_else(|| std::io::Error::other("track sample count overflow"))?;
+        let file_len = new_count
+            .checked_mul(2)
+            .ok_or_else(|| std::io::Error::other("track byte count overflow"))?;
+        writer.flush()?;
+        writer.get_ref().set_len(file_len)?;
+        *count = new_count;
+        Ok(())
     }
 
     /// Record a missing native span at its location in the archived track.

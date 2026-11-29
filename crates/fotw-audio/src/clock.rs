@@ -12,9 +12,39 @@
 //! [`HostClock`], tests pass `testing::ManualClock`, and the detection logic
 //! itself never reads a clock at all — it takes `now_ns` as an argument.
 
+use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+/// The recording owner's one-way Stop boundary, shared with capture workers.
+#[derive(Clone, Debug)]
+pub struct CaptureStop(Arc<AtomicU64>);
+
+impl Default for CaptureStop {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU64::new(u64::MAX)))
+    }
+}
+
+impl CaptureStop {
+    /// Freeze the boundary at the first accepted request on the capture clock.
+    pub fn request_at(&self, host_ns: u64) {
+        let _ = self.0.compare_exchange(
+            u64::MAX,
+            host_ns.min(u64::MAX - 1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// The frozen stop instant, if Stop has been requested.
+    #[must_use]
+    pub fn requested_at(&self) -> Option<u64> {
+        let now = self.0.load(Ordering::Acquire);
+        (now != u64::MAX).then_some(now)
+    }
+}
 /// A source of monotonic nanoseconds.
 ///
 /// `Send + Sync` because the supervisor holds one behind an `Arc` and is

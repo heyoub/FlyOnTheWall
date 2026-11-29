@@ -41,6 +41,14 @@
 //! capture, then succeeds after teardown. On a fatal wait failure, confirm the
 //! fault is reported before releasing the injected Stop hang, followed by
 //! recovery in the same process.
+//! Block endpoint activation during a reopen, request Stop, then release
+//! activation. Verify the replacement does not start and the archive uses the
+//! original Stop boundary. Disable endpoint notifications and verify that a
+//! default change still reconciles on the periodic check.
+//!
+//! Start with the mic unavailable, suspend and resume the machine, and check
+//! that the system leg continues draining while the mic gap is written. Check
+//! the full elapsed interval and both tracks' sample counts.
 //!
 //! For the idle check, close every other playback application and run `watch 600`.
 //! Check whether the system counter advances with only the silent keepalive

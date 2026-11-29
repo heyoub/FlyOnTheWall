@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use fotw_audio::clock::Clock;
+use fotw_audio::clock::{CaptureStop, Clock};
 use fotw_audio::supervisor::{
     CaptureGap, CaptureSupervisor, GapKind, HealthEvent, SupervisorConfig,
 };
@@ -598,7 +598,7 @@ fn archive_converter(format: StreamFormat, archive: TrackFormat) -> Result<Captu
 /// One supervised capture leg's control-side state — everything the pump needs
 /// to service it *except* the ring consumer, which the pump already owns and
 /// drains on the normal path. Keeping the consumer out is what lets
-/// [`supervise_channel_observed`] run inside `pump_loop` against the same `sys`/`mic`
+/// [`advance_recovery`] run inside `pump_loop` against the same `sys`/`mic`
 /// consumers the ordinary drain reads, rather than a second private copy.
 struct ChannelMeta {
     generation: u64,
@@ -657,23 +657,35 @@ fn supervise_channel(
     epoch_ns: u64,
     scratch: &mut [f32],
 ) -> Result<(), String> {
-    supervise_channel_observed(wal, meta, cons, plat, epoch_ns, scratch, &mut |_, _, _| {
-        Ok(())
-    })
+    poll_supervisor(wal, meta, plat, epoch_ns)?;
+    let mut observer = |_: &mut SessionWal, _: &[f32], _: Option<NativeContext<'_>>| Ok(());
+    drain_supervision_fixture(wal, meta, cons, epoch_ns, scratch, &mut observer)
+}
+
+#[cfg(test)]
+fn drain_supervision_fixture(
+    wal: &mut SessionWal,
+    meta: &mut ChannelMeta,
+    cons: &mut RingConsumer,
+    epoch_ns: u64,
+    scratch: &mut [f32],
+    observer: &mut ArchiveObserver<'_>,
+) -> Result<(), String> {
+    advance_recovery(wal, meta, cons, epoch_ns, false, scratch, observer)?;
+    while meta.recovery_padding > 0 {
+        advance_recovery(wal, meta, cons, epoch_ns, false, scratch, observer)?;
+    }
+    Ok(())
 }
 
 type ArchiveObserver<'a> = dyn for<'b> FnMut(&mut SessionWal, &[f32], Option<NativeContext<'b>>) -> Result<(), String>
     + 'a;
 
-#[allow(clippy::too_many_arguments)] // capture state plus a post-WAL feed observer
-fn supervise_channel_observed(
+fn poll_supervisor(
     wal: &mut SessionWal,
     meta: &mut ChannelMeta,
-    cons: &mut RingConsumer,
     plat: &(impl AudioPlatform + ?Sized),
     epoch_ns: u64,
-    scratch: &mut [f32],
-    on_pcm: &mut ArchiveObserver<'_>,
 ) -> Result<(), String> {
     if meta.recovery.is_some() || meta.recovery_padding > 0 {
         return Ok(());
@@ -691,6 +703,9 @@ fn supervise_channel_observed(
         LegChannel::System => meta.supervisor.poll(activity, &PlatformProbe(plat)),
         LegChannel::Mic => meta.supervisor.poll(activity, &OutputActivity::Unknown),
     };
+    if meta.supervisor.stop_requested_at().is_some() {
+        return Ok(());
+    }
 
     meta.monitor
         .publish(source, meta.supervisor.recovery_status());
@@ -705,7 +720,6 @@ fn supervise_channel_observed(
             meta.recovery = Some((format, gaps));
         }
     }
-    advance_recovery(wal, meta, cons, epoch_ns, false, scratch, on_pcm)?;
     // Keep a long initial outage durable while recording, rather than leaving
     // it all for Stop. Whole seconds preserve exact sample counts.
     if let (Some(until), Some(mut gap)) = (
@@ -715,16 +729,7 @@ fn supervise_channel_observed(
         gap.start_ns = until;
         gap.end_ns = until + gap.end_ns.saturating_sub(until) / 1_000_000_000 * 1_000_000_000;
         if gap.end_ns > until {
-            apply_leg_gap(
-                wal,
-                meta.channel,
-                meta.label,
-                &gap,
-                meta.wal_format,
-                epoch_ns,
-                scratch,
-                on_pcm,
-            )?;
+            queue_gap(wal, meta, &gap, epoch_ns)?;
             meta.startup_padded_until = Some(gap.end_ns);
         }
     }
@@ -882,16 +887,7 @@ fn advance_recovery(
                 .start_ns
                 .max(meta.startup_padded_until.take().unwrap_or(epoch_ns));
         }
-        apply_leg_gap(
-            wal,
-            meta.channel,
-            meta.label,
-            &gap,
-            meta.wal_format,
-            epoch_ns,
-            scratch,
-            on_pcm,
-        )?;
+        queue_gap(wal, meta, &gap, epoch_ns)?;
     }
     Ok(true)
 }
@@ -911,51 +907,22 @@ fn mark_capture_gap(
     Ok(())
 }
 
-/// Record a gap in the manifest and, if nothing was captured for it, put the
-/// missing time back into the stream as silence in this leg's own shape.
-#[allow(clippy::too_many_arguments)] // gap metadata and post-WAL observer
-fn apply_leg_gap(
+fn queue_gap(
     wal: &mut SessionWal,
-    channel: LegChannel,
-    label: &str,
+    meta: &mut ChannelMeta,
     gap: &CaptureGap,
-    format: TrackFormat,
     epoch_ns: u64,
-    scratch: &mut [f32],
-    on_pcm: &mut ArchiveObserver<'_>,
 ) -> Result<(), String> {
     let gap = CaptureGap {
         start_ns: gap.start_ns.max(epoch_ns),
         ..*gap
     };
-    if gap.duration_ns() == 0 {
-        return Ok(());
-    }
-    mark_capture_gap(wal, label, &gap, epoch_ns)?;
-
-    // A Silent gap's samples are already in the file. Padding it too would push
-    // everything after the stall later by the length of the stall — the same
-    // corruption as not padding an Unwritten one, in the other direction.
-    if gap.kind == GapKind::Silent {
-        return Ok(());
-    }
-
-    // Counted in *this* leg's interleaved samples: the gap's duration is the
-    // same on both legs, but a mono mic needs half the samples a stereo system
-    // tap does, and padding it with the system tap's count doubles the silence
-    // and shifts everything after it in that leg (#82).
-    let mut remaining = gap
-        .frames_to_pad(format.sample_rate_hz)
-        .saturating_mul(u64::from(format.channels)) as usize;
-    let chunk = PAD_CHUNK_SAMPLES.min(scratch.len());
-    scratch[..chunk].fill(0.0);
-    while remaining > 0 {
-        let n = remaining.min(chunk);
-        channel
-            .write(wal, &scratch[..n])
-            .map_err(|e| format!("could not pad the gap: {e}"))?;
-        on_pcm(wal, &scratch[..n], None)?;
-        remaining -= n;
+    mark_capture_gap(wal, meta.label, &gap, epoch_ns)?;
+    meta.recovery_padding +=
+        gap.frames_to_pad(meta.wal_format.sample_rate_hz) * u64::from(meta.wal_format.channels);
+    if gap.kind == GapKind::Unwritten {
+        meta.monitor
+            .note_missing(meta.channel.health_source(), gap.duration_ms());
     }
     Ok(())
 }
@@ -1638,7 +1605,7 @@ pub struct StopSignal(Arc<StopInner>);
 
 #[derive(Debug, Default)]
 struct StopInner {
-    requested: AtomicBool,
+    requested: CaptureStop,
     notify: tokio::sync::Notify,
 }
 
@@ -1651,14 +1618,14 @@ impl StopSignal {
 
     /// Ask the session to end. Idempotent; a second call is a no-op.
     pub fn stop(&self) {
-        self.0.requested.store(true, Ordering::Release);
+        self.0.requested.request_at(fotw_audio::clock::host_ns());
         self.0.notify.notify_waiters();
     }
 
     /// Whether [`stop`](Self::stop) has been called.
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.0.requested.load(Ordering::Acquire)
+        self.0.requested.requested_at().is_some()
     }
 
     /// Resolve once the signal is tripped, now or later.
@@ -2550,7 +2517,13 @@ pub async fn run_supervised(
             move || slot.sink(Arc::clone(&activity), counters.clone(), 1),
         )
     };
-    let _mic_watch = mic_supervisor.watch_devices(&*plat).ok();
+    let _mic_watch = mic_supervisor
+        .watch_devices(&*plat)
+        .inspect_err(|error| {
+            crate::diag!("  ! [mic] device-change notifications unavailable: {error}")
+        })
+        .ok();
+    mic_supervisor.set_stop(stop_signal.0.requested.clone());
     let mic_format = mic_supervisor.start_recovering().ok();
     if mic_format.is_none() {
         mic_cons = mic_slot.0.discard_initial_attempt();
@@ -2583,7 +2556,13 @@ pub async fn run_supervised(
     // unregisters the device-change listener the watchdog leans on to notice a
     // default-device switch. A backend with no watcher still runs the stall
     // watchdog, so a failure here is not fatal.
-    let _system_watch = sys_supervisor.watch_devices(&*plat).ok();
+    let _system_watch = sys_supervisor
+        .watch_devices(&*plat)
+        .inspect_err(|error| {
+            crate::diag!("  ! [system] device-change notifications unavailable: {error}")
+        })
+        .ok();
+    sys_supervisor.set_stop(stop_signal.0.requested.clone());
     let sys_format = sys_supervisor
         .start()
         .map_err(|e| format!("could not start the system tap: {e}"))?;
@@ -2796,6 +2775,7 @@ pub async fn run_supervised(
     // hold the drain (#85). So unlike the prebuilt path there is no tap to stop
     // on this task, and the "device did not close" diagnostic does not apply:
     // the pump always reaches `finalize`, which is the property that matters.
+    stop_signal.stop();
     stop.store(true, Ordering::Release);
     let taps_closed = true;
 
@@ -3699,7 +3679,7 @@ impl PumpTranscription {
 ///
 /// The one loop both paths share. When supervising, every
 /// [`Supervision::interval`] it polls each leg's watchdog and applies any
-/// rebuild's gap padding to the WAL in stream order (see [`supervise_channel_observed`]),
+/// rebuild's gap padding to the WAL in stream order (see [`advance_recovery`]),
 /// and on the first sight of the stop latch it detaches and closes the taps
 /// itself — the supervisors it owns are the only handle to them (#85).
 #[allow(clippy::too_many_arguments)] // the WAL, both rings and their formats, the feeds, the latch, and supervision
@@ -3825,7 +3805,10 @@ fn pump_drain(
     let mut abandoned = LegSamples::default();
 
     loop {
-        if drain_by.is_none() && stop.stopped.load(Ordering::Acquire) {
+        let requested_at = supervision
+            .as_ref()
+            .and_then(|sup| sup.system.supervisor.stop_requested_at());
+        if drain_by.is_none() && (requested_at.is_some() || stop.stopped.load(Ordering::Acquire)) {
             drain_by = Some(Instant::now() + stop.drain);
             // Under supervision the pump owns the taps, so it is the pump that
             // closes them — on a detached thread, so a wedged HAL teardown
@@ -3833,7 +3816,11 @@ fn pump_drain(
             // seen, and only once: every later pass has `drain_by == Some`, so
             // a now-tapless supervisor is never asked to rebuild below.
             if let Some(sup) = supervision.as_mut() {
-                endpoint_stop_ns = sup.system.supervisor.endpoint_time();
+                endpoint_stop_ns = sup
+                    .system
+                    .supervisor
+                    .endpoint_time()
+                    .map(|now| requested_at.unwrap_or(now));
                 let startup_gap = sup.mic.as_ref().and_then(|m| {
                     m.supervisor.pending_startup_gap().map(|mut gap| {
                         gap.start_ns = gap
@@ -3844,21 +3831,9 @@ fn pump_drain(
                 });
                 sup.stop_capture();
                 if let (None, Some(gap), Some(meta)) =
-                    (endpoint_stop_ns, startup_gap, sup.mic.as_ref())
+                    (endpoint_stop_ns, startup_gap, sup.mic.as_mut())
                 {
-                    apply_leg_gap(
-                        &mut wal,
-                        LegChannel::Mic,
-                        "mic",
-                        &gap,
-                        meta.wal_format,
-                        sup.epoch_ns,
-                        &mut scratch,
-                        &mut |wal, pcm, native| {
-                            mic_written += pcm.len() as u64;
-                            transcription.feed_archived(wal, LegChannel::Mic, pcm, native)
-                        },
-                    )?;
+                    queue_gap(&mut wal, meta, &gap, sup.epoch_ns)?;
                 }
             }
         }
@@ -3871,31 +3846,15 @@ fn pump_drain(
             && let Some(sup) = supervision.as_mut()
             && sup.last.elapsed() >= sup.interval
         {
-            supervise_channel_observed(
-                &mut wal,
-                &mut sup.system,
-                &mut sys,
-                &*sup.plat,
-                sup.epoch_ns,
-                &mut scratch,
-                &mut |wal, pcm, native| {
-                    sys_written += pcm.len() as u64;
-                    transcription.feed_archived(wal, LegChannel::System, pcm, native)
-                },
-            )?;
+            poll_supervisor(&mut wal, &mut sup.system, &*sup.plat, sup.epoch_ns)?;
+            if sup.system.supervisor.stop_requested_at().is_some() {
+                continue;
+            }
             if let Some(mic_meta) = sup.mic.as_mut() {
-                supervise_channel_observed(
-                    &mut wal,
-                    mic_meta,
-                    &mut mic,
-                    &*sup.plat,
-                    sup.epoch_ns,
-                    &mut scratch,
-                    &mut |wal, pcm, native| {
-                        mic_written += pcm.len() as u64;
-                        transcription.feed_archived(wal, LegChannel::Mic, pcm, native)
-                    },
-                )?;
+                poll_supervisor(&mut wal, mic_meta, &*sup.plat, sup.epoch_ns)?;
+            }
+            if sup.system.supervisor.stop_requested_at().is_some() {
+                continue;
             }
             sup.last = Instant::now();
         }
@@ -4092,6 +4051,10 @@ fn pump_drain(
                     end_ns,
                 )
                 .map_err(|error| error.to_string())?;
+        } else {
+            wal.write_silence_tail(LegChannel::System.source(), sup.system.recovery_padding)
+                .map_err(|error| error.to_string())?;
+            sys_written += sup.system.recovery_padding;
         }
         if let Some(mic) = sup.mic.as_mut() {
             let tail = mic.converter.finish();
@@ -4107,6 +4070,10 @@ fn pump_drain(
                         end_ns,
                     )
                     .map_err(|error| error.to_string())?;
+            } else {
+                wal.write_silence_tail(LegChannel::Mic.source(), mic.recovery_padding)
+                    .map_err(|error| error.to_string())?;
+                mic_written += mic.recovery_padding;
             }
         }
     }
@@ -5224,7 +5191,7 @@ mod supervised_recovery_tests {
     /// capture path wires one: its own ring, its own dual counters, its own
     /// supervisor — on a clock the test moves by hand, so a five-second stall
     /// costs no wall-clock time. Returns the leg's ring consumer (which the pump
-    /// owns on the real path and [`supervise_channel_observed`] drains through) alongside
+    /// owns on the real path and [`advance_recovery`] drains through) alongside
     /// the two counter handles the session would also hold, so a test can assert
     /// on either.
     fn fake_leg(
@@ -5554,11 +5521,11 @@ mod supervised_recovery_tests {
         clock.advance(Duration::from_secs(6));
         let mut forwarded = Vec::new();
         let mut native_ranges = Vec::new();
-        supervise_channel_observed(
+        poll_supervisor(&mut wal, &mut meta, &plat, 0).unwrap();
+        drain_supervision_fixture(
             &mut wal,
             &mut meta,
             &mut consumer,
-            &plat,
             0,
             &mut scratch,
             &mut |_, pcm, native| {

@@ -259,6 +259,11 @@ impl FromIterator<FrameFlags> for FrameFlags {
 /// device's native [`crate::SampleFormat`] is, so no consumer grows a
 /// per-format code path.
 pub trait FrameSink: Send {
+    /// Whether the recording owner has closed admission for this generation.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
     /// Whether an unwritten interval can be queued without materializing PCM.
     fn accepts_missing_audio(&self) -> bool {
         false
@@ -285,6 +290,10 @@ pub trait FrameSink: Send {
 }
 
 impl<T: FrameSink + ?Sized> FrameSink for Box<T> {
+    fn is_cancelled(&self) -> bool {
+        (**self).is_cancelled()
+    }
+
     fn accepts_missing_audio(&self) -> bool {
         (**self).accepts_missing_audio()
     }
