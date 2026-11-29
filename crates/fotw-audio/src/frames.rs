@@ -263,8 +263,9 @@ pub trait FrameSink: Send {
     fn on_frames(&mut self, interleaved_f32: &[f32], ts: CaptureTimestamp, flags: FrameFlags);
 
     /// Accept a span of unwritten interleaved samples as silence, in arrival
-    /// order. A backend must deliver the padding through `on_frames` if this
-    /// returns false. The following captured buffer carries the discontinuity.
+    /// order. A backend must deliver the padding through [`Self::on_frames`]
+    /// if this returns false. The following captured buffer carries the
+    /// discontinuity.
     fn on_silence_gap(&mut self, _samples: u64) -> bool {
         false
     }

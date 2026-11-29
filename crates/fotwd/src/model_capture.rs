@@ -178,7 +178,8 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     #[test]
-    fn an_output_change_through_the_lease_only_reaches_the_system_watcher() {
+    fn an_output_change_through_the_lease_only_reaches_the_system_watcher()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Mutex;
 
         #[derive(Default)]
@@ -224,7 +225,10 @@ mod tests {
                 &self,
                 signal: Arc<DeviceChangeSignal>,
             ) -> Result<Box<dyn DeviceWatch>, TapError> {
-                self.0.lock().unwrap().push(signal);
+                self.0
+                    .lock()
+                    .map_err(|_| TapError::platform("fixture watcher lock poisoned"))?
+                    .push(signal);
                 Ok(Box::new(()))
             }
             fn watch_devices_for(
@@ -239,23 +243,25 @@ mod tests {
             }
         }
 
-        let root = tempfile::tempdir().unwrap();
-        let lease = Arc::new(WorkLease::capture(&root.path().join("sessions")).unwrap());
+        let root = tempfile::tempdir()?;
+        let lease = Arc::new(WorkLease::capture(&root.path().join("sessions"))?);
         let routes = Arc::new(Routes::default());
         let platform = lease_platform(routes.clone(), lease);
         let mic = DeviceChangeSignal::new();
         let system = DeviceChangeSignal::new();
-        let _mic_watch = platform
-            .watch_devices_for(&TapId::mic("default"), mic.clone())
-            .unwrap();
-        let _system_watch = platform
-            .watch_devices_for(&TapId::system_default(), system.clone())
-            .unwrap();
-        for listener in routes.0.lock().unwrap().iter() {
+        let _mic_watch = platform.watch_devices_for(&TapId::mic("default"), mic.clone())?;
+        let _system_watch = platform.watch_devices_for(&TapId::system_default(), system.clone())?;
+        for listener in routes
+            .0
+            .lock()
+            .map_err(|_| "fixture watcher lock poisoned")?
+            .iter()
+        {
             listener.raise(DeviceChangeKind::DefaultOutput);
         }
         assert!(system.take().contains(DeviceChangeKind::DefaultOutput));
         assert!(mic.take().is_empty());
+        Ok(())
     }
 
     struct Sink;

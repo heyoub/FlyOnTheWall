@@ -79,7 +79,8 @@ fn setup_config(
     (supervisor, clock, callbacks, sink)
 }
 #[test]
-fn a_dead_capture_worker_rebuilds_and_reports_the_failure() {
+fn a_dead_capture_worker_rebuilds_and_reports_the_failure() -> Result<(), Box<dyn std::error::Error>>
+{
     use fotw_audio::supervisor::DeliveryState;
 
     let caps = fotw_audio::PlatformCaps {
@@ -89,12 +90,15 @@ fn a_dead_capture_worker_rebuilds_and_reports_the_failure() {
     let (mut supervisor, clock, callbacks, downstream) =
         setup_config(SupervisorConfig::system_mix(&caps), None, false);
     assert!(supervisor.start().is_ok());
+    let mut worker = callbacks
+        .lock()
+        .map_err(|_| "fixture callback lock poisoned")?
+        .pop()
+        .ok_or("fixture worker did not start")?;
     let mut activity = TapActivity::default();
     for count in 1..=23 {
         clock.advance(Duration::from_millis(500));
-        if let Some(sink) = callbacks.lock().unwrap().first_mut() {
-            emit(&mut **sink);
-        }
+        emit(&mut *worker);
         activity = TapActivity::new(count, 0, count);
         assert_eq!(
             supervisor.poll(activity, &OutputActivity::Unknown),
@@ -102,11 +106,10 @@ fn a_dead_capture_worker_rebuilds_and_reports_the_failure() {
         );
     }
     assert_eq!(supervisor.recovery_status().state, DeliveryState::Healthy);
-    if let Some(mut worker) = callbacks.lock().unwrap().pop() {
-        worker.on_error(TapError::CaptureWorkerStopped(
-            "capture wait failed (system error 6)".into(),
-        ));
-    }
+    worker.on_error(TapError::CaptureWorkerStopped(
+        "capture wait failed (system error 6)".into(),
+    ));
+    drop(worker);
     assert_eq!(
         supervisor.poll(activity, &OutputActivity::Unknown),
         PollOutcome::Rebuilt
@@ -116,6 +119,7 @@ fn a_dead_capture_worker_rebuilds_and_reports_the_failure() {
     assert!(supervisor.drain_events().iter().any(|event| {
         event.is_user_visible() && event.user_message().contains("system error 6")
     }));
+    Ok(())
 }
 fn emit(sink: &mut dyn FrameSink) {
     sink.on_frames(

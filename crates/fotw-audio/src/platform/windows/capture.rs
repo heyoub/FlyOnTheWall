@@ -56,16 +56,10 @@
 //! pauses during which the device position barely advances. Recorders queue
 //! the length of the gap so even a long pause fits in a bounded buffer.
 //!
-//! Above the seam, padding looks exactly like captured silence: a silent
-//! packet that carries the engine's DATA_DISCONTINUITY bit (the first loopback
-//! packet usually does) is also delivered as `SILENT | DISCONTINUITY`.
-//! `padded_frames` (through [`WasapiTap::stats`]) is the only place the two
-//! are told apart. Telling them apart downstream needs a seam flag a
-//! follow-up would add to `FrameFlags`: a bit (the next free one, `0x8`)
-//! meaning "these frames were not captured; zeros inserted by the backend to
-//! keep the sample count on the device timeline", set on every padded buffer
-//! and never on a captured one, which consumers such as fotwd's silent-buffer
-//! counters would then count apart from silence.
+//! Sinks that accept silence spans can count them separately from captured
+//! buffers. Other sinks receive padding as zeros flagged
+//! `SILENT | DISCONTINUITY`. Both paths count it in
+//! [`CaptureStats::padded_frames`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -372,7 +366,7 @@ impl Job {
                 return;
             }
         };
-        if self.stop.load(Ordering::Acquire) || self.ready.send(Ok(stream.format)).is_err() {
+        if !wasapi_core::accept_start(&self.stop, &self.ready, stream.format) {
             stream.stop_native();
             return;
         }

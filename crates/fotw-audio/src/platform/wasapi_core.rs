@@ -1002,6 +1002,15 @@ pub(crate) fn open_and_start<S>(
     Ok(Some(stream))
 }
 
+/// Delivery can begin only after the caller receives the startup result.
+pub(crate) fn accept_start(
+    stop: &std::sync::atomic::AtomicBool,
+    ready: &std::sync::mpsc::SyncSender<Result<StreamFormat, TapError>>,
+    format: StreamFormat,
+) -> bool {
+    !stop.load(std::sync::atomic::Ordering::Acquire) && ready.send(Ok(format)).is_ok()
+}
+
 // ------------------------------------------------------------ panics
 
 /// Run `f`, turning a panic into its message.
@@ -2253,6 +2262,50 @@ mod tests {
     }
 
     #[test]
+    fn resumed_loopback_queues_the_gap_before_the_packet() {
+        #[derive(Default)]
+        struct Sink {
+            packets: Recorder,
+            gaps: Vec<(usize, u64)>,
+        }
+        impl crate::FrameSink for Sink {
+            fn on_frames(&mut self, pcm: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
+                crate::FrameSink::on_frames(&mut self.packets, pcm, ts, flags);
+            }
+            fn on_silence_gap(&mut self, samples: u64) -> bool {
+                self.gaps.push((self.packets.calls.len(), samples));
+                true
+            }
+            fn on_error(&mut self, _: TapError) {}
+        }
+
+        let mut clock = PacketClock::loopback(RATE);
+        let mut sink = Sink::default();
+        let counters = CaptureCounters::default();
+        let mut scratch = [0.0; 960];
+        let pcm = loud(480);
+        for (pos, qpc) in [(0, 1_000_000_000), (480, 31_010_000_000)] {
+            let read = qpc - 10_000_000;
+            assert_eq!(
+                deliver(
+                    &mut clock,
+                    packet(pos, 480, qpc, 0),
+                    bridge(read, read),
+                    PacketBytes::Data(&pcm),
+                    STEREO_F32,
+                    &mut scratch,
+                    &mut sink,
+                    &counters,
+                ),
+                Delivery::Delivered
+            );
+        }
+        assert_eq!(sink.gaps, [(1, 2_880_000)]);
+        assert_eq!(sink.packets.calls.len(), 2);
+        assert_eq!(counters.snapshot().padded_frames, 1_440_000);
+    }
+
+    #[test]
     fn a_silent_packet_with_null_data_is_delivered_as_recorded_silence() {
         let data = loud(480);
         let (outcomes, sink, s, _) = deliver_all(
@@ -2516,6 +2569,27 @@ mod tests {
         let error = start_failure(StartWait::TimedOut).to_string();
         assert!(error.contains("5 s"), "{error}");
         assert!(error.contains("until the worker exits"), "{error}");
+    }
+
+    #[test]
+    fn a_native_start_that_finishes_after_the_timeout_is_never_accepted() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (ready, receiver) = mpsc::sync_channel(0);
+        assert!(matches!(
+            receiver.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(receiver);
+        // Even if the worker passed its stop check before the timeout, the
+        // readiness rendezvous fails once the caller has stopped waiting.
+        assert!(!accept_start(
+            &AtomicBool::new(false),
+            &ready,
+            StreamFormat::new(RATE, 2, SampleFormat::F32),
+        ));
     }
 
     #[test]
