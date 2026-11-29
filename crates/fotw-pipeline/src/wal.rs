@@ -407,6 +407,7 @@ pub struct SttRecord {
 /// A live session being written to disk.
 #[derive(Debug)]
 pub struct SessionWal {
+    samples_written: [u64; 2],
     dir: PathBuf,
     manifest: Manifest,
     system: BufWriter<File>,
@@ -528,6 +529,7 @@ impl SessionWal {
         };
 
         let mut wal = Self {
+            samples_written: [0; 2],
             system: BufWriter::new(create(&dir.join("system.pcm"))?),
             mic: BufWriter::new(create(&dir.join("mic.pcm"))?),
             stt: BufWriter::new(create(&dir.join("stt.jsonl"))?),
@@ -559,13 +561,119 @@ impl SessionWal {
     /// Append system-audio samples.
     pub fn write_system(&mut self, pcm: &[f32]) -> std::io::Result<()> {
         write_pcm(&mut self.system, pcm)?;
+        self.samples_written[0] += pcm.len() as u64;
         self.maybe_sync()
     }
 
     /// Append microphone samples.
     pub fn write_mic(&mut self, pcm: &[f32]) -> std::io::Result<()> {
         write_pcm(&mut self.mic, pcm)?;
+        self.samples_written[1] += pcm.len() as u64;
         self.maybe_sync()
+    }
+
+    /// Contiguous archive cursor for the track, including buffered writes.
+    pub fn track_samples(&self, source: crate::replay::ReplaySource) -> u64 {
+        match source {
+            crate::replay::ReplaySource::System => self.samples_written[0],
+            crate::replay::ReplaySource::Mic => self.samples_written[1],
+        }
+    }
+
+    /// The missing prefix before a packet at `end_ns`, measured from the
+    /// archive cursor. Both bounds use the same track clock.
+    pub fn samples_before_host(
+        &self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        epoch_ns: u64,
+        end_ns: u64,
+    ) -> (u64, u64) {
+        let channels = u64::from(format.channels);
+        let rate = u128::from(format.sample_rate_hz);
+        let cursor = self.track_samples(source) / channels;
+        let elapsed = u128::from(end_ns.saturating_sub(epoch_ns));
+        let end = ((elapsed * rate + 500_000_000) / 1_000_000_000) as u64;
+        let start_ns = epoch_ns.saturating_add((u128::from(cursor) * 1_000_000_000 / rate) as u64);
+        (
+            start_ns,
+            end.saturating_sub(cursor).saturating_mul(channels),
+        )
+    }
+
+    /// End a track at the stop boundary. A terminal hole is immediately
+    /// readable as zero PCM and needs no per-block processing on the pump.
+    pub fn finish_capture_track(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        epoch_ns: u64,
+        stop_ns: u64,
+    ) -> std::io::Result<u64> {
+        use crate::replay::ReplaySource;
+
+        let (start_ns, samples) = self.samples_before_host(source, format, epoch_ns, stop_ns);
+        if samples == 0 {
+            return Ok(0);
+        }
+        let (name, writer, count) = match source {
+            ReplaySource::System => ("system", &mut self.system, &mut self.samples_written[0]),
+            ReplaySource::Mic => ("mic", &mut self.mic, &mut self.samples_written[1]),
+        };
+        let new_count = count
+            .checked_add(samples)
+            .ok_or_else(|| std::io::Error::other("track sample count overflow"))?;
+        let file_len = new_count
+            .checked_mul(2)
+            .ok_or_else(|| std::io::Error::other("track byte count overflow"))?;
+        writer.flush()?;
+        writer.get_ref().set_len(file_len)?;
+        *count = new_count;
+        let start_ms = start_ns.saturating_sub(epoch_ns) / 1_000_000;
+        let end_ms = stop_ns.saturating_sub(epoch_ns) / 1_000_000;
+        let covered_end = self
+            .manifest
+            .gaps
+            .iter()
+            .filter(|gap| {
+                gap.reason
+                    .split_once(':')
+                    .is_some_and(|(leg, _)| leg == name)
+            })
+            .filter(|gap| gap.start_ms <= start_ms)
+            .map(|gap| gap.end_ms)
+            .max()
+            .unwrap_or(start_ms);
+        let start_ms = start_ms.max(covered_end);
+        if end_ms > start_ms {
+            self.mark_gap(start_ms, end_ms, format!("{name}:capture-tail"))?;
+        }
+        Ok(samples)
+    }
+
+    /// Record a missing native span at its location in the archived track.
+    pub fn mark_missing_audio(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        converter: &fotw_dsp::archive::CaptureArchive,
+        native_samples: u64,
+    ) -> std::io::Result<(u64, u64)> {
+        let base = self.track_samples(source) / u64::from(format.channels);
+        let (start, end) = converter.pending_span(native_samples);
+        let to_ms = |frame: u64| {
+            (u128::from(base.saturating_add(frame)) * 1_000 / u128::from(format.sample_rate_hz))
+                as u64
+        };
+        let (start_ms, end_ms) = (to_ms(start), to_ms(end));
+        if end_ms > start_ms {
+            let reason = match source {
+                crate::replay::ReplaySource::System => "system:capture-packet-gap",
+                crate::replay::ReplaySource::Mic => "mic:capture-packet-gap",
+            };
+            self.mark_gap(start_ms, end_ms, reason)?;
+        }
+        Ok((start_ms, end_ms))
     }
 
     /// Append a finalized STT result.

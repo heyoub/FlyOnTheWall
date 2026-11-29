@@ -259,6 +259,15 @@ impl FromIterator<FrameFlags> for FrameFlags {
 /// device's native [`crate::SampleFormat`] is, so no consumer grows a
 /// per-format code path.
 pub trait FrameSink: Send {
+    /// Whether an unwritten interval can be queued without materializing PCM.
+    fn accepts_missing_audio(&self) -> bool {
+        false
+    }
+
+    /// Queue an unwritten interval of interleaved samples before the next PCM.
+    /// Implementations advertising support must preserve its full length.
+    fn on_missing_audio(&mut self, _samples: u64) {}
+
     /// A buffer of `interleaved_f32.len() / channels` frames arrived.
     fn on_frames(&mut self, interleaved_f32: &[f32], ts: CaptureTimestamp, flags: FrameFlags);
 
@@ -276,6 +285,13 @@ pub trait FrameSink: Send {
 }
 
 impl<T: FrameSink + ?Sized> FrameSink for Box<T> {
+    fn accepts_missing_audio(&self) -> bool {
+        (**self).accepts_missing_audio()
+    }
+
+    fn on_missing_audio(&mut self, samples: u64) {
+        (**self).on_missing_audio(samples);
+    }
     fn on_frames(&mut self, interleaved_f32: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
         (**self).on_frames(interleaved_f32, ts, flags);
     }

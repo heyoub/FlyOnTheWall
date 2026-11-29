@@ -7,8 +7,8 @@
 //! (32-bit float, 16-bit PCM, or 32-bit PCM with 32 or 24 valid bits),
 //! through a hard limiter at -40 dBFS; anything else is refused and silent.
 //!
-//! *smoke*: reports whether the default input exists, opens the mic and system taps together for
-//! 20 s, and plays its own quiet synthetic tone (440 Hz at -40 dBFS) from 6 s
+//! *smoke*: reports whether the default input exists, opens both taps for
+//! 20 s by default, and plays its own quiet synthetic tone (440 Hz at -40 dBFS) from 6 s
 //! to 12 s on the default output. Reports per leg: sink calls, frames, flags,
 //! timestamp monotonicity, the rate measured from timestamps, per-second RMS of
 //! the system leg (tone window vs quiet windows), the backend counters, and how
@@ -23,27 +23,31 @@
 //! endpoint's shared-mode format and check that its capture resumes at the
 //! new format.
 //!
-//! After a default-output rebuild, switch back within 15 seconds. Confirm
-//! capture follows the final route after the cooldown without a second
-//! notification and that the mic keeps recording. Repeat with several rapid
-//! switches, and check that they result in one deferred rebuild.
+//! After a rebuild, switch that default again within 15 seconds. Repeat for
+//! each leg. Confirm capture follows the final endpoint after the cooldown
+//! without further notification. Also switch away and back during startup
+//! and verify that the same endpoint does not use an extra attempt.
 //!
 //! With the mic and system mix recording synthetic signals, change outputs
 //! and leave the replacement idle before playing its first signal. Inspect
 //! both archive tracks. The system gap ends at the replacement's first packet,
 //! and the recovered system signal stays aligned with the mic timeline. Repeat
-//! with a pause near ten seconds and an over-limit pause. Check for ring drops,
-//! duplicate padding and a reported discontinuity on the over-limit path.
+//! with a 30-second interval with no packets. Check both tracks' PCM length,
+//! the manifest duration, and the recovered packet position. Check for ring
+//! drops and duplicate padding, including during slow archive writes.
 //!
 //! For driver fault injection, hold startup or teardown past the control-side
 //! deadline. Check that model setup stays blocked while the worker owns
-//! capture, then succeeds after teardown. On a fatal wait failure, check that
-//! supervision reports the failure before the injected Stop hang is released.
+//! capture, then succeeds after teardown. On a fatal wait failure, confirm the
+//! fault is reported before releasing the injected Stop hang, followed by
+//! recovery in the same process.
 //!
-//! For the idle check, close every other playback application and run `watch 30`.
+//! For the idle check, close every other playback application and run `watch 600`.
 //! Check whether the system counter advances with only the silent keepalive
 //! running, and whether the watch reports any rebuilds. Use `tone-check` before
 //! `smoke`, and compare the tone-window RMS with the quiet-window RMS.
+//! Use `smoke 120` with synthetic signals on both legs to qualify the frame-rate
+//! estimates and measure alignment error after device changes or sleep.
 
 #[cfg(not(target_os = "windows"))]
 fn main() {
@@ -54,7 +58,10 @@ fn main() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None | Some("smoke") => win::smoke(),
+        None | Some("smoke") => {
+            let secs = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(20);
+            win::smoke(secs);
+        }
         Some("watch") => {
             let secs = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(120);
             win::watch(secs);
@@ -65,7 +72,9 @@ fn main() {
         }
         Some("tone-check") => win::tone_check(),
         Some(other) => {
-            eprintln!("unknown mode {other}; use smoke | watch <secs> | tone <secs> | tone-check");
+            eprintln!(
+                "unknown mode {other}; use smoke [secs] | watch <secs> | tone <secs> | tone-check"
+            );
         }
     }
 }
@@ -92,6 +101,7 @@ mod win {
         calls: u64,
         frames: u64,
         silent: u64,
+        missing_samples: u64,
         disc: u64,
         ts_err: u64,
         nonmono: u64,
@@ -112,6 +122,14 @@ mod win {
     }
 
     impl FrameSink for Sink {
+        fn accepts_missing_audio(&self) -> bool {
+            true
+        }
+
+        fn on_missing_audio(&mut self, samples: u64) {
+            self.leg.lock().unwrap().missing_samples += samples;
+        }
+
         fn on_frames(&mut self, pcm: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
             let frames = pcm.len() as u64 / self.channels.load(Ordering::Relaxed).max(1);
             if let Some(a) = &self.activity {
@@ -178,7 +196,7 @@ mod win {
         }
     }
 
-    pub fn smoke() {
+    pub fn smoke(secs: u64) {
         let plat = WindowsPlatform::new();
         println!("caps: {:?}", plat.caps());
         let mics = plat.mics();
@@ -236,9 +254,7 @@ mod win {
         let tone_to = Duration::from_secs(12);
         std::thread::sleep(tone_from);
         let tone = tone::play(tone_to - tone_from);
-        std::thread::sleep(
-            Duration::from_secs(20) - started.elapsed().min(Duration::from_secs(20)),
-        );
+        std::thread::sleep(Duration::from_secs(secs.max(12)).saturating_sub(started.elapsed()));
         if let Err(e) = tone {
             println!("tone: {e}");
         }
@@ -380,10 +396,11 @@ mod win {
                         let a = c.snapshot();
                         let l = l.lock().unwrap();
                         format!(
-                            "{n}: buffers={} frames={} silent={} disc={} ts_err={} errors={}",
+                            "{n}: buffers={} frames={} silent={} missing_samples={} disc={} ts_err={} errors={}",
                             a.buffers,
                             a.frames,
                             a.silent_buffers,
+                            l.missing_samples,
                             l.disc,
                             l.ts_err,
                             l.errors.len()

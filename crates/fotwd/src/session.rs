@@ -513,6 +513,16 @@ struct SupervisedSink {
 }
 
 impl FrameSink for SupervisedSink {
+    fn accepts_missing_audio(&self) -> bool {
+        true
+    }
+
+    fn on_missing_audio(&mut self, samples: u64) {
+        if let Some(producer) = self.producer.as_mut() {
+            producer.push_missing_audio(samples);
+        }
+    }
+
     fn on_frames(&mut self, pcm: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
         let silent = flags.contains(FrameFlags::SILENT);
         // The watchdog's three relaxed atomic adds — its whole real-time cost.
@@ -553,6 +563,20 @@ enum LegChannel {
 }
 
 impl LegChannel {
+    fn health_source(self) -> fotw_web::recorder::CaptureSource {
+        match self {
+            Self::System => fotw_web::recorder::CaptureSource::System,
+            Self::Mic => fotw_web::recorder::CaptureSource::Mic,
+        }
+    }
+
+    fn source(self) -> fotw_pipeline::replay::ReplaySource {
+        match self {
+            Self::System => fotw_pipeline::replay::ReplaySource::System,
+            Self::Mic => fotw_pipeline::replay::ReplaySource::Mic,
+        }
+    }
+
     fn write(self, wal: &mut SessionWal, pcm: &[f32]) -> std::io::Result<()> {
         match self {
             Self::System => wal.write_system(pcm),
@@ -654,10 +678,7 @@ fn supervise_channel_observed(
     if meta.recovery.is_some() || meta.recovery_padding > 0 {
         return Ok(());
     }
-    let source = match meta.channel {
-        LegChannel::System => fotw_web::recorder::CaptureSource::System,
-        LegChannel::Mic => fotw_web::recorder::CaptureSource::Mic,
-    };
+    let source = meta.channel.health_source();
     if meta.monitor.take_retry(source) {
         meta.supervisor.request_retry();
     }
@@ -674,7 +695,10 @@ fn supervise_channel_observed(
     meta.monitor
         .publish(source, meta.supervisor.recovery_status());
     for event in meta.supervisor.drain_events() {
-        if event.is_user_visible() {
+        if event.is_user_visible()
+            && !(matches!(event, HealthEvent::Recovered { .. })
+                && meta.supervisor.uses_endpoint_timeline())
+        {
             crate::diag!("  ! [{}] {}", meta.label, event.user_message());
         }
         if let HealthEvent::Recovered { gaps, format, .. } = event {
@@ -707,6 +731,39 @@ fn supervise_channel_observed(
     Ok(())
 }
 
+fn pop_capture(
+    wal: &mut SessionWal,
+    meta: &ChannelMeta,
+    consumer: &mut RingConsumer,
+    scratch: &mut [f32],
+) -> Result<usize, String> {
+    if let Some(samples) = consumer.take_missing_audio() {
+        let (start, end) = wal
+            .mark_missing_audio(
+                meta.channel.source(),
+                meta.wal_format,
+                &meta.converter,
+                samples,
+            )
+            .map_err(|e| e.to_string())?;
+        meta.monitor
+            .note_missing(meta.channel.health_source(), end - start);
+        crate::diag!(
+            "  ! [{}] {:.3} s missing audio",
+            meta.label,
+            (end - start) as f64 / 1_000.0
+        );
+    }
+    if consumer.has_silence_gap() && consumer.slots() > scratch.len() {
+        consumer
+            .stage_pcm(wal.dir(), scratch)
+            .map_err(|e| e.to_string())?;
+    }
+    consumer
+        .pop_capture_into(scratch)
+        .map_err(|e| e.to_string())
+}
+
 // Recovery keeps the retired consumer in place while the normal pump
 // drains a long silence marker in turns with the other leg.
 fn advance_recovery(
@@ -718,21 +775,46 @@ fn advance_recovery(
     scratch: &mut [f32],
     on_pcm: &mut ArchiveObserver<'_>,
 ) -> Result<bool, String> {
+    if meta.awaiting_packet.is_none()
+        && meta.recovery.is_none()
+        && meta.recovery_padding == 0
+        && meta.supervisor.endpoint_time().is_some()
+        && wal.track_samples(meta.channel.source()) == 0
+        && let Some(end_ns) = cons.first_capture_host_ns().filter(|ns| *ns > epoch_ns)
+    {
+        meta.awaiting_packet = Some(CaptureGap {
+            start_ns: epoch_ns,
+            end_ns,
+            kind: GapKind::Unwritten,
+            reason: fotw_audio::supervisor::GapReason::InitiallyUnavailable,
+        });
+    }
     if let Some(mut gap) = meta.awaiting_packet {
         let first_host_ns = cons.first_capture_host_ns();
         // If Stop wins before the first packet, keep the known portion of the
         // gap reported by the supervisor.
         if first_host_ns.is_some() || stopping {
-            gap.start_ns = gap.start_ns.max(epoch_ns);
             gap.end_ns = first_host_ns.unwrap_or(gap.end_ns);
+            (gap.start_ns, meta.recovery_padding) = wal.samples_before_host(
+                meta.channel.source(),
+                meta.wal_format,
+                epoch_ns,
+                gap.end_ns,
+            );
             mark_capture_gap(wal, meta.label, &gap, epoch_ns)?;
+            meta.monitor
+                .note_missing(meta.channel.health_source(), gap.duration_ms());
+            crate::diag!(
+                "  ! [{}] capture handoff, {:.3} s missing audio",
+                meta.label,
+                gap.duration_ns() as f64 / 1_000_000_000.0,
+            );
             meta.awaiting_packet = None;
-            meta.recovery_padding = gap
-                .frames_to_pad(meta.wal_format.sample_rate_hz)
-                .saturating_mul(u64::from(meta.wal_format.channels));
         }
     }
     if meta.recovery_padding > 0 {
+        cons.stage_pcm(wal.dir(), scratch)
+            .map_err(|e| e.to_string())?;
         let n = usize::try_from(meta.recovery_padding)
             .unwrap_or(usize::MAX)
             .min(PAD_CHUNK_SAMPLES)
@@ -748,7 +830,13 @@ fn advance_recovery(
     let Some((format, gaps)) = meta.recovery.take() else {
         return Ok(false);
     };
-    if cons.has_silence_gap() && cons.slots() > scratch.len() {
+    if (meta.supervisor.uses_endpoint_timeline() || cons.has_silence_gap())
+        && cons.slots() > scratch.len()
+    {
+        meta.slot
+            .0
+            .stage_replacement(wal.dir(), scratch)
+            .map_err(|e| e.to_string())?;
         meta.recovery = Some((format, gaps));
         return Ok(false);
     }
@@ -758,7 +846,7 @@ fn advance_recovery(
     let mut remaining = cons.slots();
     while remaining > 0 {
         let limit = remaining.min(scratch.len());
-        let n = cons.pop_into(&mut scratch[..limit]);
+        let n = pop_capture(wal, meta, cons, &mut scratch[..limit])?;
         if n == 0 {
             break;
         }
@@ -2433,6 +2521,10 @@ pub async fn run_supervised(
     let mic_slot = ProducerSlot::holding(mic_prod);
     let sys_activity = Arc::new(ActivityCounters::new());
     let mic_activity = Arc::new(ActivityCounters::new());
+    let endpoint_epoch = plat
+        .caps()
+        .endpoint_bound_system_mix
+        .then(|| clock.now_ns());
 
     // Start physical input before the system-audio process tap. macOS 26.3 can
     // block the microphone's AudioDeviceStart indefinitely while a process-tap
@@ -2517,12 +2609,16 @@ pub async fn run_supervised(
     // The session epoch on the same host clock every tap stamps from, so a gap's
     // host-clock bounds convert to session-relative milliseconds by subtraction
     // (#82). `SessionWal` does not record one itself.
-    let epoch_ns = clock.now_ns();
+    let epoch_ns = endpoint_epoch.unwrap_or_else(|| clock.now_ns());
 
     // Both legs on one epoch, settled before either socket exists (#86), and
     // only when both are actually transcribed — a lone leg has nothing to line
     // up against.
-    let both_legs_transcribed = mic_format.is_some() && transcription.transcribes_mic();
+    // Endpoint tracks include their leading interval in the archive and
+    // speech feed. Applying a second offset to provider results would move it.
+    let both_legs_transcribed = sys_supervisor.endpoint_time().is_none()
+        && mic_format.is_some()
+        && transcription.transcribes_mic();
     let anchors = if both_legs_transcribed {
         anchor_legs(&sys_counters, &mic_counters, ANCHOR_DEADLINE).await
     } else {
@@ -3725,6 +3821,7 @@ fn pump_drain(
     // teardown it never performed — left `moved` true on every pass and the
     // pump never looked at it again (#85).
     let mut drain_by: Option<Instant> = None;
+    let mut endpoint_stop_ns = None;
     let mut abandoned = LegSamples::default();
 
     loop {
@@ -3736,6 +3833,7 @@ fn pump_drain(
             // seen, and only once: every later pass has `drain_by == Some`, so
             // a now-tapless supervisor is never asked to rebuild below.
             if let Some(sup) = supervision.as_mut() {
+                endpoint_stop_ns = sup.system.supervisor.endpoint_time();
                 let startup_gap = sup.mic.as_ref().and_then(|m| {
                     m.supervisor.pending_startup_gap().map(|mut gap| {
                         gap.start_ns = gap
@@ -3745,7 +3843,9 @@ fn pump_drain(
                     })
                 });
                 sup.stop_capture();
-                if let (Some(gap), Some(meta)) = (startup_gap, sup.mic.as_ref()) {
+                if let (None, Some(gap), Some(meta)) =
+                    (endpoint_stop_ns, startup_gap, sup.mic.as_ref())
+                {
                     apply_leg_gap(
                         &mut wal,
                         LegChannel::Mic,
@@ -3840,7 +3940,11 @@ fn pump_drain(
         }
 
         let n = if system_ready {
-            sys.pop_into(&mut scratch)
+            if let Some(sup) = supervision.as_ref() {
+                pop_capture(&mut wal, &sup.system, &mut sys, &mut scratch)?
+            } else {
+                sys.pop_into(&mut scratch)
+            }
         } else {
             0
         };
@@ -3884,7 +3988,11 @@ fn pump_drain(
         }
 
         let m = if mic_ready {
-            mic.pop_into(&mut scratch)
+            if let Some(meta) = supervision.as_ref().and_then(|sup| sup.mic.as_ref()) {
+                pop_capture(&mut wal, meta, &mut mic, &mut scratch)?
+            } else {
+                mic.pop_into(&mut scratch)
+            }
         } else {
             0
         };
@@ -3975,11 +4083,31 @@ fn pump_drain(
         wal.write_system(&tail).map_err(|e| e.to_string())?;
         sys_written += tail.len() as u64;
         transcription.feed_archived(&mut wal, LegChannel::System, &tail, None)?;
+        if let Some(end_ns) = endpoint_stop_ns {
+            sys_written += wal
+                .finish_capture_track(
+                    LegChannel::System.source(),
+                    sup.system.wal_format,
+                    sup.epoch_ns,
+                    end_ns,
+                )
+                .map_err(|error| error.to_string())?;
+        }
         if let Some(mic) = sup.mic.as_mut() {
             let tail = mic.converter.finish();
             wal.write_mic(&tail).map_err(|e| e.to_string())?;
             mic_written += tail.len() as u64;
             transcription.feed_archived(&mut wal, LegChannel::Mic, &tail, None)?;
+            if let Some(end_ns) = endpoint_stop_ns {
+                mic_written += wal
+                    .finish_capture_track(
+                        LegChannel::Mic.source(),
+                        mic.wal_format,
+                        sup.epoch_ns,
+                        end_ns,
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
         }
     }
     transcription.finish()?;

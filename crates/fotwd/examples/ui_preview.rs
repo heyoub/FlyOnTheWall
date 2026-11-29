@@ -592,6 +592,7 @@ impl fotw_web::RecorderControl for RecoveryPreview {
                 attempts: 0,
                 max_attempts: 3,
                 retry_in_ms: None,
+                latest_missing_ms: None,
             },
             mic: SourceCaptureStatus {
                 state,
@@ -602,6 +603,7 @@ impl fotw_web::RecorderControl for RecoveryPreview {
                 },
                 max_attempts: 3,
                 retry_in_ms: None,
+                latest_missing_ms: None,
             },
         }))
     }

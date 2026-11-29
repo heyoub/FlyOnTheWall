@@ -48,12 +48,14 @@ impl CaptureMonitor {
             attempts: 0,
             max_attempts: 0,
             retry_in_ms: None,
+            latest_missing_ms: None,
         };
         let health = inner.health.get_or_insert(CaptureHealth {
             system: unavailable,
             mic: unavailable,
         });
-        *source_mut(health, source) = SourceCaptureStatus {
+        let leg = source_mut(health, source);
+        *leg = SourceCaptureStatus {
             state: match status.state {
                 DeliveryState::Confirming => CaptureDelivery::Confirming,
                 DeliveryState::Healthy => CaptureDelivery::Healthy,
@@ -66,7 +68,19 @@ impl CaptureMonitor {
             attempts: status.attempts,
             max_attempts: status.max_attempts,
             retry_in_ms: status.retry_in_ms,
+            latest_missing_ms: leg.latest_missing_ms,
         };
+    }
+
+    /// Record the duration of the newest identified gap for this source.
+    pub fn note_missing(&self, source: CaptureSource, duration_ms: u64) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if duration_ms > 0
+            && !inner.closed
+            && let Some(health) = inner.health.as_mut()
+        {
+            source_mut(health, source).latest_missing_ms = Some(duration_ms);
+        }
     }
 
     /// Queue once, only for an exhausted source. HTTP/session identity checks

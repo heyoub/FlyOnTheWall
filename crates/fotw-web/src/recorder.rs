@@ -88,6 +88,9 @@ pub struct SourceCaptureStatus {
     pub max_attempts: u32,
     /// Remaining delay for a queued attempt.
     pub retry_in_ms: Option<u64>,
+    /// Duration of the newest identified missing interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_missing_ms: Option<u64>,
 }
 
 /// Independent health for each capture source.

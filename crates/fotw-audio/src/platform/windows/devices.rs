@@ -1,7 +1,8 @@
 //! Endpoint enumeration and resolution. Runs only on threads inside the MTA.
 
+use ::windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use ::windows::Win32::Media::Audio::{
-    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
+    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
 };
 use ::windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 
@@ -39,4 +40,23 @@ pub(super) fn resolve_mic(en: &IMMDeviceEnumerator, tap: &TapId) -> Result<IMMDe
         let device = DeviceId::new(wasapi_core::DEFAULT_DEVICE);
         wasapi_core::open_error(code(&e), "default microphone", tap, Some(&device))
     })
+}
+
+pub(super) fn output_peak() -> Result<f32, TapError> {
+    let en = enumerator()?;
+    let err = |e: ::windows::core::Error| {
+        wasapi_core::open_error(
+            code(&e),
+            "default output meter",
+            &TapId::system_default(),
+            None,
+        )
+    };
+    // SAFETY: the enumerator and endpoint are live on this COM thread.
+    let device = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) }.map_err(err)?;
+    // SAFETY: activates the endpoint's meter on the same thread.
+    let meter: IAudioMeterInformation =
+        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(err)?;
+    // SAFETY: plain call on a live meter.
+    unsafe { meter.GetPeakValue() }.map_err(err)
 }

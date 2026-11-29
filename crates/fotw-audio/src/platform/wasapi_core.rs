@@ -527,6 +527,7 @@ pub(crate) struct PacketClock {
     pad_loopback_pauses: bool,
     /// QPC padding for time the device position has yet to account for.
     qpc_pad_credit: u64,
+    rate_anchor: Option<(u64, u64)>,
 }
 
 impl PacketClock {
@@ -542,6 +543,7 @@ impl PacketClock {
             offset: None,
             pad_loopback_pauses: false,
             qpc_pad_credit: 0,
+            rate_anchor: None,
         }
     }
 
@@ -589,25 +591,39 @@ impl PacketClock {
             // that credit first if no usable stamp locates a distinct gap.
             return possible;
         };
-        let raw = self.project(anchor, self.delivered.saturating_add(advance));
-        let reduced = self.project(anchor, self.delivered.saturating_add(advance - possible));
-        let raw_error = host.abs_diff(raw);
-        let reduced_error = host.abs_diff(reduced);
-        if raw_error.min(reduced_error) <= STAMP_TOLERANCE_NS {
-            return if raw_error < reduced_error {
-                0
-            } else {
-                possible
-            };
-        }
         let missing =
             self.frames_for_gap(host.saturating_sub(self.project(anchor, self.delivered)));
         advance.saturating_sub(missing).min(possible)
     }
 
+    fn measure_rate(&mut self, position: u64, host: u64, flags: FrameFlags) -> u64 {
+        if flags.intersects(FrameFlags::DISCONTINUITY | FrameFlags::TIMESTAMP_ERROR) {
+            self.rate_anchor = None;
+            return 0;
+        }
+        let (first_position, first_host) = *self.rate_anchor.get_or_insert((position, host));
+        let elapsed_ns = host.saturating_sub(first_host);
+        if elapsed_ns < 30_000_000_000 {
+            return 0;
+        }
+        self.rate_anchor = Some((position, host));
+        let frames = u128::from(position.saturating_sub(first_position));
+        let rate = frames * 1_000_000_000_000_000 / u128::from(elapsed_ns);
+        let nominal = u128::from(self.rate) * 1_000_000;
+        if rate.abs_diff(nominal) > nominal / 100 {
+            return 0;
+        }
+        u64::try_from(rate).unwrap_or(0)
+    }
+
     /// Map one packet. `bridge` is a clock reading taken on this wakeup,
     /// before the packet was read; its `host_after` doubles as the read time.
+    #[cfg(test)]
     pub(crate) fn map(&mut self, meta: PacketMeta, bridge: ClockBridge) -> Mapped {
+        self.map_packet(meta, bridge, false)
+    }
+
+    fn map_packet(&mut self, meta: PacketMeta, bridge: ClockBridge, sparse: bool) -> Mapped {
         let mut flags = FrameFlags::empty();
         if meta.native_flags & AUDCLNT_SILENT != 0 {
             flags |= FrameFlags::SILENT;
@@ -650,7 +666,7 @@ impl PacketClock {
                 self.qpc_pad_credit -= overlap;
                 let gap = advance - overlap;
                 flags |= FrameFlags::DISCONTINUITY;
-                if gap <= u64::from(self.rate) * MAX_PAD_SECONDS {
+                if sparse || gap <= u64::from(self.rate) * MAX_PAD_SECONDS {
                     pad_frames = gap;
                 } else {
                     // Not padded, so the delivered count no longer measures
@@ -670,10 +686,10 @@ impl PacketClock {
             }
         }
         self.expected_position = meta.device_position.checked_add(u64::from(meta.frames));
-        if self.pad_loopback_pauses
+        if (self.pad_loopback_pauses || sparse)
             && let (Some(h), Some(a)) = (device_host, self.anchor)
         {
-            let at = self.delivered + pad_frames;
+            let at = self.delivered.saturating_add(pad_frames);
             let elapsed = self.frames_ns(at.saturating_sub(a.delivered));
             let missing = h.saturating_sub(self.project(a, at));
             // An idle engine may stop advancing its device position. Require
@@ -686,15 +702,17 @@ impl PacketClock {
             {
                 let extra = self.frames_for_gap(missing);
                 flags |= FrameFlags::DISCONTINUITY;
-                if pad_frames.saturating_add(extra) > u64::from(self.rate) * MAX_PAD_SECONDS {
+                if !sparse
+                    && pad_frames.saturating_add(extra) > u64::from(self.rate) * MAX_PAD_SECONDS
+                {
                     pad_frames = 0;
                     outage = true;
                     self.anchor = None;
                     self.candidate = None;
                 } else {
                     // A fresh bad stamp after a sufficiently late read can
-                    // mimic a pause. One stamp can commit up to ten seconds
-                    // of zeros and subsequent stamps cannot retract them.
+                    // mimic a pause. One qualified stamp can commit a gap
+                    // and subsequent stamps cannot retract it.
                     // Waiting for confirmation would require holding PCM
                     // back or placing that first resumed packet before its gap.
                     pad_frames += extra;
@@ -703,7 +721,7 @@ impl PacketClock {
             }
         }
         // Frames into the stream at which this packet's first frame lands.
-        let at = self.delivered + pad_frames;
+        let at = self.delivered.saturating_add(pad_frames);
         let deviation_ns = device_host
             .zip(self.anchor)
             .map(|(h, a)| self.project(a, at).abs_diff(h));
@@ -764,11 +782,11 @@ impl PacketClock {
             .max(self.last_end.unwrap_or(0))
             .min(host);
         let pad_ts = CaptureTimestamp::new(self.delivered, pad_host);
-        self.delivered += pad_frames;
+        self.delivered = self.delivered.saturating_add(pad_frames);
         let ts = CaptureTimestamp::new(self.delivered, host);
         if !outage {
             // An outage packet is never delivered, so it does not count.
-            self.delivered += u64::from(meta.frames);
+            self.delivered = self.delivered.saturating_add(u64::from(meta.frames));
             self.last_host = Some(host);
             self.last_end = Some(host.saturating_add(self.frames_ns(u64::from(meta.frames))));
         }
@@ -919,7 +937,8 @@ pub(crate) fn deliver(
             return Delivery::Dropped;
         }
     };
-    let mapped = clock.map(meta, bridge);
+    let sparse = sink.accepts_missing_audio();
+    let mapped = clock.map_packet(meta, bridge, sparse);
     if mapped.outage {
         CaptureCounters::add(&c.discontinuities, 1);
         return Delivery::Outage;
@@ -931,7 +950,11 @@ pub(crate) fn deliver(
     // instead of receiving a burst of zeros that may overrun their buffers.
     // The fallback counts each chunk as it is delivered, even during unwind.
     let mut done = 0;
-    if mapped.pad_frames > 0
+    if mapped.pad_frames > 0 && sparse {
+        sink.on_missing_audio(mapped.pad_frames.saturating_mul(channels as u64));
+        CaptureCounters::add(&c.padded_frames, mapped.pad_frames);
+        done = mapped.pad_frames;
+    } else if mapped.pad_frames > 0
         && sink.on_silence_gap(mapped.pad_frames.saturating_mul(channels as u64))
     {
         CaptureCounters::add(&c.padded_frames, mapped.pad_frames);
@@ -988,6 +1011,15 @@ pub(crate) fn deliver(
     if let Some(d) = mapped.deviation_ns {
         CaptureCounters::raise(&c.max_stamp_deviation_ns, d);
     }
+    let rate = clock.measure_rate(meta.device_position, mapped.ts.host_ns, mapped.flags);
+    if rate > 0
+        || mapped
+            .flags
+            .intersects(FrameFlags::DISCONTINUITY | FrameFlags::TIMESTAMP_ERROR)
+    {
+        c.clock_rate_microhz
+            .store(rate, std::sync::atomic::Ordering::Relaxed);
+    }
     Delivery::Delivered
 }
 
@@ -1014,8 +1046,7 @@ pub(crate) fn dispatch_packet(
     bytes.map(deliver)
 }
 
-/// A worker holds this until its start is accepted or its resources are gone.
-/// It stays with the worker if the caller times out.
+/// Reserves the leg until the worker releases its native resources.
 pub(crate) struct PendingStart(&'static std::sync::atomic::AtomicBool);
 
 impl PendingStart {
@@ -1024,7 +1055,7 @@ impl PendingStart {
 
         slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| {
-                TapError::platform("a previous start for this audio leg is still pending")
+                TapError::platform("a previous stream for this audio leg still owns its resources")
             })?;
         Ok(Self(slot))
     }
@@ -1055,12 +1086,12 @@ pub(crate) fn open_and_start<S>(
 }
 
 /// Delivery can begin only after the caller receives the startup result.
-pub(crate) fn accept_start(
+pub(crate) fn accept_start<T>(
     stop: &std::sync::atomic::AtomicBool,
-    ready: &std::sync::mpsc::SyncSender<Result<StreamFormat, TapError>>,
-    format: StreamFormat,
+    ready: &std::sync::mpsc::SyncSender<Result<T, TapError>>,
+    started: T,
 ) -> bool {
-    !stop.load(std::sync::atomic::Ordering::Acquire) && ready.send(Ok(format)).is_ok()
+    !stop.load(std::sync::atomic::Ordering::Acquire) && ready.send(Ok(started)).is_ok()
 }
 
 // ------------------------------------------------------------ panics
@@ -1106,9 +1137,10 @@ pub(crate) enum StartWait {
 /// The error `start()` reports when its capture thread did not answer.
 pub(crate) fn start_failure(wait: StartWait) -> TapError {
     match wait {
-        StartWait::TimedOut => TapError::platform(
-            "the stream did not report starting within 5 s; cancellation was requested. +             Another start for this audio leg is blocked until the worker exits",
-        ),
+        StartWait::TimedOut => TapError::Cleanup {
+            state: crate::CleanupState::Unconfirmed,
+            message: "the stream did not report starting within 5 s. Cancellation was requested. Another start for this audio leg is blocked until the worker exits".into(),
+        },
         StartWait::Disconnected(Err(message)) => TapError::platform(format!(
             "the WASAPI capture thread panicked while starting: {message}"
         )),
@@ -1377,6 +1409,7 @@ pub(crate) const DEFAULT_DEVICE: &str = "default";
 /// say what the device actually did.
 #[derive(Debug, Default)]
 pub struct CaptureCounters {
+    pub(crate) clock_rate_microhz: std::sync::atomic::AtomicU64,
     pub(crate) packets: std::sync::atomic::AtomicU64,
     pub(crate) frames: std::sync::atomic::AtomicU64,
     pub(crate) silent_packets: std::sync::atomic::AtomicU64,
@@ -1394,6 +1427,9 @@ pub struct CaptureCounters {
 /// A point-in-time copy of [`CaptureCounters`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CaptureStats {
+    /// Estimated device frame rate over a continuous 30-second window,
+    /// in microhertz. Zero until there is a qualified estimate.
+    pub clock_rate_microhz: u64,
     /// Packets delivered by `GetBuffer` (each became one or more sink calls).
     pub packets: u64,
     /// Frames the device delivered (padding excluded).
@@ -1404,11 +1440,7 @@ pub struct CaptureStats {
     pub discontinuities: u64,
     /// Packets whose native timestamp could not be used.
     pub timestamp_errors: u64,
-    /// Zero frames synthesised to fill device-position gaps: exactly the
-    /// frames delivered with `SILENT | DISCONTINUITY` that the device never
-    /// produced. The seam cannot tell these apart from captured silence (a
-    /// silent packet carrying the engine's discontinuity bit has the same
-    /// flags), so this counter is the only place padding is visible.
+    /// Missing frames represented by a sparse marker or fallback zero PCM.
     pub padded_frames: u64,
     /// Wakeups that found no packet (`AUDCLNT_S_BUFFER_EMPTY`).
     pub empty_wakeups: u64,
@@ -1433,6 +1465,7 @@ impl CaptureCounters {
     pub fn snapshot(&self) -> CaptureStats {
         use std::sync::atomic::Ordering::Relaxed;
         CaptureStats {
+            clock_rate_microhz: self.clock_rate_microhz.load(Relaxed),
             packets: self.packets.load(Relaxed),
             frames: self.frames.load(Relaxed),
             silent_packets: self.silent_packets.load(Relaxed),
@@ -2394,6 +2427,98 @@ mod tests {
         }
         assert_eq!(counters.snapshot().padded_frames, 0);
         assert_eq!(sink.calls.len(), 1);
+    }
+
+    #[test]
+    fn thirty_seconds_without_loopback_packets_keeps_the_full_interval() {
+        let mut clock = PacketClock::loopback(RATE);
+        let first = 1_000_000_000;
+        clock.map(packet(0, 480, first, 0), bridge(first, first));
+        let resumed = first + 30_010_000_000;
+        let mapped = clock.map_packet(packet(480, 480, resumed, 0), bridge(resumed, resumed), true);
+        assert_eq!(mapped.pad_frames, 30 * u64::from(RATE));
+    }
+
+    #[test]
+    fn rate_estimate_resolves_independent_clocks_and_restarts_after_a_glitch() {
+        let mut fast = PacketClock::new(RATE);
+        let mut slow = PacketClock::new(RATE);
+        for clock in [&mut fast, &mut slow] {
+            assert_eq!(clock.measure_rate(0, 0, FrameFlags::empty()), 0);
+        }
+        let a = fast.measure_rate(1_440_144, 30_000_000_000, FrameFlags::SILENT);
+        let b = slow.measure_rate(1_439_856, 30_000_000_000, FrameFlags::empty());
+        assert_eq!((a, b), (48_004_800_000, 47_995_200_000));
+        assert_eq!(
+            fast.measure_rate(1_441_000, 30_010_000_000, FrameFlags::TIMESTAMP_ERROR),
+            0
+        );
+        assert_eq!(
+            fast.measure_rate(2_880_000, 60_010_000_000, FrameFlags::empty()),
+            0
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(256))]
+        #[test]
+        fn packet_observations_advance_one_timeline(
+            events in proptest::collection::vec((0..4u8, 3..100u64, proptest::bool::ANY), 1..100)
+        ) {
+            let mut clock = PacketClock::loopback(RATE);
+            let mut host = 1_000_000_000;
+            let mut device = 0;
+            let mut total = 0;
+            let mut mapped = clock.map_packet(packet(device, 480, host, 0), bridge(host, host), true);
+            for (kind, periods, silent) in events {
+                device += 480;
+                host += 10_000_000;
+                total += 480;
+                let mut flags = if silent { AUDCLNT_SILENT } else { 0 };
+                let missing = match kind {
+                    0 => {
+                        host += periods * 10_000_000;
+                        // Require valid stamps on both sides of a quiet interval.
+                        if mapped.flags.contains(FrameFlags::TIMESTAMP_ERROR) {
+                            device += periods * 480;
+                        }
+                        periods * 480
+                    }
+                    1 => {
+                        flags |= AUDCLNT_TIMESTAMP_ERROR;
+                        0
+                    }
+                    2 => {
+                        flags |= AUDCLNT_DISCONTINUITY;
+                        host += periods * 10_000_000;
+                        device += periods * 480;
+                        periods * 480
+                    }
+                    _ => 0,
+                };
+                mapped = clock.map_packet(packet(device, 480, host, flags), bridge(host, host), true);
+                proptest::prop_assert!(!mapped.outage);
+                proptest::prop_assert_eq!(mapped.flags.contains(FrameFlags::SILENT), silent);
+                proptest::prop_assert_eq!(mapped.pad_frames, missing);
+                total += missing;
+                proptest::prop_assert_eq!(mapped.ts.device_frames, total);
+                proptest::prop_assert_eq!(clock.delivered(), total + 480);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_device_position_catchup_consumes_only_the_overlapping_credit() {
+        let mut clock = PacketClock::loopback(RATE);
+        let mapped: Vec<_> = [
+            (0, 1_000_000_000),
+            (480, 2_010_000_000),
+            (1_632, 2_030_000_000),
+        ]
+        .into_iter()
+        .map(|(pos, qpc)| clock.map(packet(pos, 480, qpc, 0), bridge(qpc, qpc)))
+        .collect();
+        assert_eq!(mapped.iter().map(|m| m.pad_frames).sum::<u64>(), 48_480);
     }
 
     #[test]

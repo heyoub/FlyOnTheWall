@@ -93,12 +93,14 @@ fn native_details_use_per_source_health_and_the_actual_active_engines() {
         attempts: 0,
         max_attempts: 3,
         retry_in_ms: None,
+        latest_missing_ms: None,
     };
     let recovering = SourceCaptureStatus {
         state: CaptureDelivery::Recovering,
         attempts: 1,
         max_attempts: 3,
         retry_in_ms: Some(1000),
+        latest_missing_ms: Some(30_000),
     };
     let status = RecordingStatus::recording(1000, 10000)
         .with_capture_health(Some(CaptureHealth {
@@ -122,7 +124,14 @@ fn native_details_use_per_source_health_and_the_actual_active_engines() {
     let view = RecorderView::from_status(&status);
     assert_eq!(view.title, "Recording");
     assert!(view.stop_enabled);
-    assert!(view.detail.contains("Microphone: recovering"));
+    assert!(
+        view.detail
+            .contains("Microphone: recovering (attempt 1 of 3)")
+    );
+    assert!(
+        view.detail
+            .contains("Microphone: 30.000 s missing in last gap")
+    );
     assert!(view.detail.contains("System: deepgram (nova-3)"));
     assert!(view.detail.contains("Mic: whisper.cpp (small.en)"));
     assert!(view.detail.contains("3 s pending"));

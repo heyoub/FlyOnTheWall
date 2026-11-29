@@ -52,6 +52,7 @@ use crate::ids::{AppInfo, DeviceId, DeviceInfo, TapId};
 use crate::permission::{Permission, PermissionState, PlatformCaps};
 use crate::platform::wasapi_core;
 use crate::tap::{AudioPlatform, AudioTap, BoxFuture, DeviceWatch, SystemScope};
+use crate::watchdog::OutputActivity;
 
 pub use crate::platform::wasapi_core::{CaptureCounters, CaptureStats};
 use capture::Leg;
@@ -213,6 +214,18 @@ impl AudioPlatform for WindowsPlatform {
 
     fn events(&self) -> Receiver<PlatformEvent> {
         self.bus.subscribe()
+    }
+
+    fn output_activity(&self) -> OutputActivity {
+        // Only positive evidence qualifies. Zero can also mean exclusive
+        // playback bypassed the software meter, or a quiet render period.
+        // The keepalive writes digital zero and contributes no signal.
+        let peak = com::on_com_thread(Duration::from_millis(100), devices::output_peak);
+        if peak.is_ok_and(|value| value.is_finite() && value > 0.0) {
+            OutputActivity::Active
+        } else {
+            OutputActivity::Unknown
+        }
     }
 
     fn watch_devices(

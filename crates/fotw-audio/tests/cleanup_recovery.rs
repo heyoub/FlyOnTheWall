@@ -135,3 +135,127 @@ fn repeated_stop_preserves_the_original_cleanup_diagnostic_without_growth() {
     }
     assert_eq!(*opens.lock().unwrap(), 1);
 }
+
+#[test]
+fn completed_cleanup_unblocks_a_later_recovery() {
+    assert!(exercise_worker_cleanup(false, false, 15).is_ok());
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(256))]
+    #[test]
+    fn cancellation_and_late_cleanup_keep_one_worker(
+        timed_out in proptest::bool::ANY,
+        stopped in proptest::bool::ANY,
+        blocked_seconds in 1..75u64,
+    ) {
+        exercise_worker_cleanup(timed_out, stopped, blocked_seconds)?;
+    }
+}
+
+fn exercise_worker_cleanup(
+    timed_out: bool,
+    stopped: bool,
+    blocked_seconds: u64,
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    use fotw_audio::supervisor::DeliveryState;
+    use fotw_audio::{CaptureTimestamp, FrameFlags};
+    use proptest::{prop_assert, prop_assert_eq, prop_assert_ne};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Worker {
+        inner: Tap,
+        done: Arc<AtomicBool>,
+    }
+
+    impl AudioTap for Worker {
+        fn id(&self) -> &TapId {
+            self.inner.id()
+        }
+        fn format(&self) -> StreamFormat {
+            self.inner.format()
+        }
+        fn format_is_authoritative(&self) -> bool {
+            true
+        }
+        fn owns_sink_through_cleanup(&self) -> bool {
+            true
+        }
+        fn poll_cleanup(&mut self) -> Option<bool> {
+            Some(self.done.load(Ordering::Acquire))
+        }
+        fn start(&mut self, sink: Box<dyn FrameSink>) -> Result<StreamFormat, TapError> {
+            self.inner.start(sink)
+        }
+        fn stop(&mut self) -> Result<(), TapError> {
+            if self.done.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                self.inner.stop()
+            }
+        }
+    }
+
+    let clock = ManualClock::new();
+    let done = Arc::new(AtomicBool::new(false));
+    let worker_done = done.clone();
+    let callback: Callback = Arc::default();
+    let worker_callback = callback.clone();
+    let sink = SinkHandle::new();
+    let downstream = sink.clone();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let worker_opens = opens.clone();
+    let mut supervisor = CaptureSupervisor::new(
+        SupervisorConfig::default(),
+        clock.clone(),
+        move || {
+            let attempt = worker_opens.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Worker {
+                inner: Tap {
+                    id: TapId::system_default(),
+                    sink: worker_callback.clone(),
+                    cleanup: CleanupState::Unconfirmed,
+                    fail_start: attempt == 0 && timed_out,
+                },
+                done: worker_done.clone(),
+            }))
+        },
+        move || downstream.sink(),
+    );
+    prop_assert_eq!(supervisor.start_recovering().is_err(), timed_out);
+    let stale = callback.lock().unwrap().take();
+    let Some(mut stale) = stale else {
+        return Err(proptest::test_runner::TestCaseError::fail(
+            "no fixture sink",
+        ));
+    };
+    if !timed_out {
+        stale.on_error(TapError::StreamFormatChanged);
+        prop_assert_ne!(supervisor.recovery_status().state, DeliveryState::Healthy);
+    }
+    supervisor.poll(TapActivity::default(), &OutputActivity::Unknown);
+    stale.on_frames(&[0.25], CaptureTimestamp::new(0, 0), FrameFlags::empty());
+    stale.on_error(TapError::StreamFormatChanged);
+    prop_assert_eq!(sink.calls(), 0);
+    if stopped {
+        prop_assert!(supervisor.stop().is_err());
+    }
+    clock.advance(Duration::from_secs(blocked_seconds));
+    supervisor.poll(TapActivity::default(), &OutputActivity::Unknown);
+    prop_assert_eq!(opens.load(Ordering::Relaxed), 1);
+    done.store(true, Ordering::Release);
+    clock.advance(Duration::from_secs(15));
+    let outcome = supervisor.poll(TapActivity::default(), &OutputActivity::Unknown);
+    if stopped {
+        prop_assert_eq!(outcome, PollOutcome::Stopped);
+        prop_assert_eq!(opens.load(Ordering::Relaxed), 1);
+        prop_assert!(supervisor.start().is_ok());
+    } else {
+        prop_assert_eq!(outcome, PollOutcome::Rebuilt);
+    }
+    prop_assert_eq!(opens.load(Ordering::Relaxed), 2);
+    stale.on_frames(&[0.25], CaptureTimestamp::new(0, 0), FrameFlags::empty());
+    stale.on_error(TapError::StreamFormatChanged);
+    prop_assert_eq!(sink.calls(), 0);
+    Ok(())
+}

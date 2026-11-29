@@ -50,11 +50,10 @@
 //! Until it is, `PlatformCaps::emits_silence_when_idle` says `false`, the
 //! safe value (see `windows/mod.rs`).
 //!
-//! Missing frames are padded before the next packet. A gap
-//! over ten seconds ends the stream as an invalidation. For loopback,
-//! the packet clock also uses corroborated host timestamps to cover idle
-//! pauses during which the device position barely advances. Recorders queue
-//! the length of the gap so even a long pause fits in a bounded buffer.
+//! The packet clock reports missing frames before the next packet. For
+//! loopback, corroborated host timestamps cover pauses during which the
+//! device position barely advances. Recording sinks queue the full span in
+//! sample units. Sinks requiring PCM callbacks have a bounded fallback.
 //!
 //! Sinks that accept silence spans can count them separately from captured
 //! buffers. Other sinks receive padding as zeros flagged
@@ -133,17 +132,22 @@ pub struct WasapiTap {
     id: TapId,
     leg: Leg,
     hint: StreamFormat,
-    running: Option<Running>,
-    /// A capture thread that did not finish within the start or stop deadline. Kept so
-    /// a later `stop()` can still confirm it, and so `start()` refuses to run
-    /// two streams for one tap.
-    orphan: Option<JoinHandle<()>>,
+    worker: Worker,
     counters: Arc<CaptureCounters>,
     bus: Arc<EventBus>,
 }
 
+enum Worker {
+    Idle,
+    Running(Running),
+    /// Start or Stop reached its deadline. The thread still owns its lease
+    /// and resources. The control side may reap it as soon as it exits.
+    CleanupPending(JoinHandle<()>),
+}
+
 struct Running {
     format: StreamFormat,
+    endpoint: DeviceId,
     stop: Arc<AtomicBool>,
     format_changed: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -153,7 +157,7 @@ impl std::fmt::Debug for WasapiTap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WasapiTap")
             .field("id", &self.id)
-            .field("running", &self.running.is_some())
+            .field("running", &self.running().is_some())
             .finish()
     }
 }
@@ -165,8 +169,7 @@ impl WasapiTap {
             id,
             leg,
             hint: hint.resolve(StreamFormat::new(48_000, channels, SampleFormat::F32)),
-            running: None,
-            orphan: None,
+            worker: Worker::Idle,
             counters: Arc::new(CaptureCounters::default()),
             bus,
         }
@@ -181,23 +184,41 @@ impl WasapiTap {
     /// Whether the capture thread is still running.
     #[must_use]
     pub fn is_capturing(&self) -> bool {
-        self.running
-            .as_ref()
-            .is_some_and(|r| !r.thread.is_finished())
+        self.running().is_some_and(|r| !r.thread.is_finished())
     }
 
-    fn confirm_orphan(&mut self) -> Result<(), TapError> {
-        if let Some(thread) = self.orphan.take() {
-            if !wait_finished(&thread, STOP_TIMEOUT) {
-                self.orphan = Some(thread);
-                return Err(TapError::Cleanup {
-                    state: CleanupState::Unconfirmed,
-                    message: "the previous WASAPI capture thread has not exited".into(),
-                });
-            }
+    fn running(&self) -> Option<&Running> {
+        if let Worker::Running(running) = &self.worker {
+            Some(running)
+        } else {
+            None
+        }
+    }
+
+    fn confirm_cleanup(&mut self) -> Result<(), TapError> {
+        if let Worker::CleanupPending(thread) = &self.worker
+            && !wait_finished(thread, STOP_TIMEOUT)
+        {
+            return Err(TapError::Cleanup {
+                state: CleanupState::Unconfirmed,
+                message: "the previous capture thread has not exited".into(),
+            });
+        }
+        self.reap_cleanup();
+        Ok(())
+    }
+
+    fn reap_cleanup(&mut self) -> bool {
+        let Worker::CleanupPending(thread) = &self.worker else {
+            return matches!(self.worker, Worker::Idle);
+        };
+        if !thread.is_finished() {
+            return false;
+        }
+        if let Worker::CleanupPending(thread) = std::mem::replace(&mut self.worker, Worker::Idle) {
             let _ = thread.join();
         }
-        Ok(())
+        true
     }
 }
 
@@ -224,20 +245,35 @@ impl crate::tap::AudioTap for WasapiTap {
     }
 
     fn format(&self) -> StreamFormat {
-        self.running.as_ref().map_or(self.hint, |r| r.format)
+        self.running().map_or(self.hint, |r| r.format)
     }
 
     fn format_is_authoritative(&self) -> bool {
-        self.running
-            .as_ref()
+        self.running()
             .is_some_and(|r| !r.format_changed.load(Ordering::Acquire))
     }
 
+    fn endpoint_id(&self) -> Option<&DeviceId> {
+        self.running().map(|running| &running.endpoint)
+    }
+
+    fn resolve_default_endpoint(&self) -> Result<Option<DeviceId>, TapError> {
+        let (leg, id) = (self.leg.clone(), self.id.clone());
+        super::com::on_com_thread(Duration::from_millis(100), move || {
+            let device = leg.resolve(&id)?;
+            devices::device_id(&device).map(DeviceId::new).map(Some)
+        })
+    }
+
+    fn poll_cleanup(&mut self) -> Option<bool> {
+        Some(self.reap_cleanup())
+    }
+
     fn start(&mut self, sink: Box<dyn FrameSink>) -> Result<StreamFormat, TapError> {
-        if self.running.is_some() {
+        if self.running().is_some() {
             return Err(TapError::AlreadyRunning);
         }
-        self.confirm_orphan()?;
+        self.confirm_cleanup()?;
         let pending = self.leg.reserve_start()?;
         // Fix the host-clock epoch on the control thread, before any packet.
         let _ = clock::host_ns();
@@ -254,7 +290,7 @@ impl crate::tap::AudioTap for WasapiTap {
             counters: self.counters.clone(),
             bus: self.bus.clone(),
             ready: ready_tx,
-            pending,
+            _lease: pending,
         };
         let name = if matches!(self.leg, Leg::Loopback) {
             "fotw-wasapi-system"
@@ -266,9 +302,10 @@ impl crate::tap::AudioTap for WasapiTap {
             .spawn(move || job.run())
             .map_err(|e| TapError::io("spawning the WASAPI capture thread", e))?;
         match ready_rx.recv_timeout(START_TIMEOUT) {
-            Ok(Ok(format)) => {
-                self.running = Some(Running {
+            Ok(Ok((format, endpoint))) => {
+                self.worker = Worker::Running(Running {
                     format,
+                    endpoint,
                     stop,
                     format_changed,
                     thread,
@@ -281,9 +318,16 @@ impl crate::tap::AudioTap for WasapiTap {
                 if wait_finished(&thread, STOP_TIMEOUT) {
                     let _ = thread.join();
                 } else {
-                    self.orphan = Some(thread);
+                    self.worker = Worker::CleanupPending(thread);
                 }
-                Err(error)
+                if matches!(self.worker, Worker::CleanupPending(_)) {
+                    Err(TapError::Cleanup {
+                        state: CleanupState::Unconfirmed,
+                        message: error.to_string(),
+                    })
+                } else {
+                    Err(error)
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // The thread ended without a word (a panic while opening): it
@@ -293,7 +337,7 @@ impl crate::tap::AudioTap for WasapiTap {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 stop.store(true, Ordering::Release);
-                self.orphan = Some(thread);
+                self.worker = Worker::CleanupPending(thread);
                 Err(wasapi_core::start_failure(StartWait::TimedOut))
             }
         }
@@ -304,18 +348,26 @@ impl crate::tap::AudioTap for WasapiTap {
     }
 
     fn stop(&mut self) -> Result<(), TapError> {
-        let Some(running) = self.running.take() else {
-            return self.confirm_orphan();
-        };
-        running.stop.store(true, Ordering::Release);
-        if wait_finished(&running.thread, STOP_TIMEOUT) {
-            let _ = running.thread.join();
+        if self.request_stop().is_ok() {
             Ok(())
         } else {
-            self.orphan = Some(running.thread);
+            self.confirm_cleanup()
+        }
+    }
+
+    fn request_stop(&mut self) -> Result<(), TapError> {
+        if matches!(self.worker, Worker::Running(_))
+            && let Worker::Running(running) = std::mem::replace(&mut self.worker, Worker::Idle)
+        {
+            running.stop.store(true, Ordering::Release);
+            self.worker = Worker::CleanupPending(running.thread);
+        }
+        if self.reap_cleanup() {
+            Ok(())
+        } else {
             Err(TapError::Cleanup {
                 state: CleanupState::Unconfirmed,
-                message: "the WASAPI capture thread did not exit within 2 s".into(),
+                message: "the capture worker is still releasing the previous stream".into(),
             })
         }
     }
@@ -331,8 +383,8 @@ struct Job {
     format_changed: Arc<AtomicBool>,
     counters: Arc<CaptureCounters>,
     bus: Arc<EventBus>,
-    ready: mpsc::SyncSender<Result<StreamFormat, TapError>>,
-    pending: PendingStart,
+    ready: mpsc::SyncSender<Result<(StreamFormat, DeviceId), TapError>>,
+    _lease: PendingStart,
 }
 
 /// Why the capture loop ended.
@@ -370,15 +422,19 @@ impl Job {
                 return;
             }
         };
-        if !wasapi_core::accept_start(&self.stop, &self.ready, stream.format) {
+        if !wasapi_core::accept_start(
+            &self.stop,
+            &self.ready,
+            (stream.format, stream.endpoint.clone()),
+        ) {
             stream.stop_native();
             return;
         }
-        // A receiver accepted this start. Failed or abandoned starts hold the
-        // slot through teardown so a replacement cannot overlap them.
-        drop(self.pending);
         let mmcss = Mmcss::register();
         let _ = mmcss.registered();
+        if self.sink.accepts_missing_audio() {
+            self.sink.on_missing_audio(0);
+        }
 
         // Sink callbacks run after packet release. Publish failures before
         // native Stop, which may stall even after the capture loop has exited.
@@ -571,6 +627,7 @@ impl Keepalive {
 /// event handle outlives the client that signals it ([`Signalled`] owns the
 /// two together, during construction as well).
 struct Stream {
+    endpoint: DeviceId,
     format: StreamFormat,
     encoding: Encoding,
     block_align: usize,
@@ -621,22 +678,29 @@ pub(super) unsafe fn read_mix_format(p: *const WAVEFORMATEX) -> RawMixFormat {
     }
 }
 
-impl Stream {
-    fn open(leg: &Leg, tap: &TapId) -> Result<Self, TapError> {
+impl Leg {
+    fn resolve(&self, tap: &TapId) -> Result<IMMDevice, TapError> {
         let en = devices::enumerator()?;
-        let device = match leg {
-            Leg::Mic => devices::resolve_mic(&en, tap)?,
+        match self {
+            Self::Mic => devices::resolve_mic(&en, tap),
             // SAFETY: plain COM call on a live enumerator.
-            Leg::Loopback => {
+            Self::Loopback => {
                 unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) }.map_err(|e| {
                     if code(&e) == wasapi_core::E_NOTFOUND {
                         TapError::DeviceNotFound(DeviceId::new("default output"))
                     } else {
                         wasapi_core::open_error(code(&e), "default output", tap, None)
                     }
-                })?
+                })
             }
-        };
+        }
+    }
+}
+
+impl Stream {
+    fn open(leg: &Leg, tap: &TapId) -> Result<Self, TapError> {
+        let device = leg.resolve(tap)?;
+        let endpoint = DeviceId::new(devices::device_id(&device)?);
         let what = if matches!(leg, Leg::Loopback) {
             "system audio loopback"
         } else {
@@ -703,6 +767,7 @@ impl Stream {
                 TapError::platform("the audio engine's packet does not fit in memory")
             })?;
         Ok(Self {
+            endpoint,
             format,
             encoding,
             block_align,
@@ -784,6 +849,9 @@ impl Stream {
         loop {
             if stop.load(Ordering::Acquire) {
                 return Exit::Stopped;
+            }
+            if self.disconnect_reason() != DisconnectReason::None {
+                return Exit::Invalidated;
             }
             if !skip_wait {
                 // SAFETY: a live event handle owned by self.

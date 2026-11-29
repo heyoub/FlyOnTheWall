@@ -213,6 +213,20 @@ pub struct CaptureArchive {
     failure: Option<String>,
 }
 impl CaptureArchive {
+    /// Archive frames before and after the next native span, relative to this
+    /// generation's emitted archive frames. Includes any converter tail.
+    pub fn pending_span(&self, native_samples: u64) -> (u64, u64) {
+        let c = &self.converter;
+        let start = c.target_frames();
+        let frames = c.input_samples.saturating_add(native_samples) / u64::from(c.input_channels);
+        let end =
+            (u128::from(frames) * u128::from(c.output_rate) / u128::from(c.input_rate)) as u64;
+        (
+            start.saturating_sub(c.output_frames),
+            end.saturating_sub(c.output_frames),
+        )
+    }
+
     /// Active native input shape for this converter/tap generation.
     pub fn input_format(&self) -> (u32, u16) {
         (self.converter.input_rate, self.converter.input_channels)

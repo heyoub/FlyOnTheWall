@@ -41,6 +41,19 @@ impl AudioTap for LeasedTap {
     fn format_is_authoritative(&self) -> bool {
         self.tap.as_ref().unwrap().format_is_authoritative()
     }
+    fn endpoint_id(&self) -> Option<&DeviceId> {
+        self.tap.as_ref()?.endpoint_id()
+    }
+    fn resolve_default_endpoint(&self) -> Result<Option<DeviceId>, TapError> {
+        self.tap
+            .as_ref()
+            .map_or(Ok(None), |tap| tap.resolve_default_endpoint())
+    }
+    fn poll_cleanup(&mut self) -> Option<bool> {
+        let done = self.tap.as_mut()?.poll_cleanup();
+        self.stopped |= done == Some(true);
+        done
+    }
     fn owns_sink_through_cleanup(&self) -> bool {
         self.worker_owns_sink
     }
@@ -65,6 +78,12 @@ impl AudioTap for LeasedTap {
     fn stop(&mut self) -> Result<(), TapError> {
         self.stop_attempted = true;
         let result = self.tap.as_mut().unwrap().stop();
+        self.observe(&result);
+        result
+    }
+    fn request_stop(&mut self) -> Result<(), TapError> {
+        self.stop_attempted = true;
+        let result = self.tap.as_mut().unwrap().request_stop();
         self.observe(&result);
         result
     }
@@ -118,6 +137,12 @@ impl FrameSink for LeasedSink {
     }
     fn on_silence_gap(&mut self, samples: u64) -> bool {
         self.sink.on_silence_gap(samples)
+    }
+    fn accepts_missing_audio(&self) -> bool {
+        self.sink.accepts_missing_audio()
+    }
+    fn on_missing_audio(&mut self, samples: u64) {
+        self.sink.on_missing_audio(samples);
     }
     fn on_error(&mut self, error: TapError) {
         self.sink.on_error(error);

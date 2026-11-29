@@ -10,8 +10,11 @@
 //! recoverable anyway, since the write-ahead log is written independently of
 //! the network path (docs/REQUIREMENTS.md 5.2, 5.3).
 
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -24,9 +27,16 @@ pub struct AudioRing;
 struct SilenceRun {
     start: u64,
     end: u64,
+    missing: bool,
 }
 
 const SILENCE_RUN_CAPACITY: usize = 64;
+
+#[derive(Debug, Default)]
+struct PendingMissing {
+    samples: AtomicU64,
+    closed: AtomicBool,
+}
 
 /// Latest callback timing mapped to this generation's accepted PCM samples.
 ///
@@ -126,6 +136,7 @@ impl AudioRing {
         let dropped = Arc::new(AtomicU64::new(0));
         let clock = Arc::new(ClockMailbox::default());
         let published_samples = Arc::new(AtomicU64::new(0));
+        let pending_missing = Arc::new(PendingMissing::default());
         (
             RingProducer {
                 inner: producer,
@@ -136,6 +147,8 @@ impl AudioRing {
                 accepted_samples: 0,
                 clock_sequence: 0,
                 timing_faults: 0,
+                positioned: false,
+                pending_missing: Arc::clone(&pending_missing),
             },
             RingConsumer {
                 inner: consumer,
@@ -144,6 +157,9 @@ impl AudioRing {
                 clock,
                 published_samples,
                 read_samples: 0,
+                pending_missing,
+                reported_missing_end: 0,
+                staged: None,
             },
         )
     }
@@ -160,6 +176,14 @@ pub struct RingProducer {
     accepted_samples: u64,
     clock_sequence: u64,
     timing_faults: u64,
+    positioned: bool,
+    pending_missing: Arc<PendingMissing>,
+}
+
+impl Drop for RingProducer {
+    fn drop(&mut self) {
+        self.pending_missing.closed.store(true, Ordering::Release);
+    }
 }
 
 impl RingProducer {
@@ -192,11 +216,39 @@ impl RingProducer {
         let gap = SilenceRun {
             start: self.accepted_samples,
             end: self.accepted_samples.saturating_add(samples),
+            missing: false,
         };
         if self.silence.push(gap).is_ok() {
             self.publish_samples(samples);
         } else {
             self.dropped.fetch_add(samples, Ordering::Relaxed);
+        }
+    }
+
+    /// Preserve missing time in the capture clock. Passing zero enables
+    /// this for later ring overruns without creating a marker.
+    pub fn push_missing_audio(&mut self, samples: u64) {
+        self.positioned = true;
+        let total = self
+            .pending_missing
+            .samples
+            .load(Ordering::Relaxed)
+            .saturating_add(samples);
+        if total == 0 {
+            return;
+        }
+        let gap = SilenceRun {
+            start: self.accepted_samples,
+            end: self.accepted_samples.saturating_add(total),
+            missing: true,
+        };
+        if self.silence.push(gap).is_ok() {
+            self.pending_missing.samples.store(0, Ordering::Relaxed);
+            self.publish_samples(total);
+        } else {
+            // A full marker queue may delay reporting. Until it can accept
+            // this span, subsequent PCM is also missing, in the same span.
+            self.pending_missing.samples.store(total, Ordering::Relaxed);
         }
     }
 
@@ -236,8 +288,17 @@ impl RingProducer {
         host_ns: u64,
         flags: u32,
     ) -> usize {
+        if self.positioned {
+            self.push_missing_audio(0);
+        }
         let sample_start = self.accepted_samples;
-        let sample_count = self.push_complete_block(block);
+        let sample_count = if self.pending_missing.samples.load(Ordering::Relaxed) == 0 {
+            self.push_complete_block(block)
+        } else {
+            self.dropped
+                .fetch_add(block.len() as u64, Ordering::Relaxed);
+            0
+        };
         if !block.is_empty() {
             self.clock_sequence = self.clock_sequence.wrapping_add(1);
             // FrameFlags' stable WASAPI-compatible bits: discontinuity=2,
@@ -256,6 +317,9 @@ impl RingProducer {
                 dropped_samples: self.dropped_frames(),
                 timing_faults: self.timing_faults,
             });
+            if self.positioned && sample_count == 0 {
+                self.push_missing_audio(block.len() as u64);
+            }
         }
         sample_count
     }
@@ -292,6 +356,17 @@ pub struct RingConsumer {
     clock: Arc<ClockMailbox>,
     published_samples: Arc<AtomicU64>,
     read_samples: u64,
+    pending_missing: Arc<PendingMissing>,
+    reported_missing_end: u64,
+    staged: Option<StagedPcm>,
+}
+
+#[derive(Debug)]
+struct StagedPcm {
+    file: File,
+    read: u64,
+    end: u64,
+    bytes: Vec<u8>,
 }
 
 impl RingConsumer {
@@ -315,22 +390,108 @@ impl RingConsumer {
     /// Whether the drain still contains a queued span of unwritten silence.
     #[must_use]
     pub fn has_silence_gap(&self) -> bool {
-        self.silence.peek().is_ok()
+        self.next_gap().is_some()
+    }
+
+    fn next_gap(&self) -> Option<SilenceRun> {
+        self.silence
+            .peek()
+            .ok()
+            .copied()
+            .or_else(|| {
+                let (start, end) = self.published_boundary();
+                (end > start).then_some(SilenceRun {
+                    start,
+                    end,
+                    missing: true,
+                })
+            })
+            .filter(|gap| gap.end > self.read_samples)
+    }
+
+    fn published_boundary(&self) -> (u64, u64) {
+        let closed = self.pending_missing.closed.load(Ordering::Acquire);
+        let published = self.published_samples.load(Ordering::Acquire);
+        let tail = if closed {
+            self.pending_missing.samples.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        (published, published.saturating_add(tail))
+    }
+
+    /// Surface a compact missing span once, before any of it is drained.
+    pub fn take_missing_audio(&mut self) -> Option<u64> {
+        let gap = self.next_gap()?;
+        if gap.missing && gap.start == self.read_samples && gap.end > self.reported_missing_end {
+            self.reported_missing_end = gap.end;
+            Some(gap.end - gap.start)
+        } else {
+            None
+        }
+    }
+
+    /// Free PCM slots while preceding silence or a retired generation is
+    /// being written. The staging file carries captured samples only and is
+    /// removed on close. Its unread data still precedes later ring PCM.
+    pub fn stage_pcm(&mut self, dir: &Path, scratch: &mut [f32]) -> io::Result<()> {
+        let limit = self.inner.slots().min(scratch.len());
+        if limit == 0 {
+            return Ok(());
+        }
+        if self.staged.is_none() {
+            self.staged = Some(StagedPcm {
+                file: tempfile::tempfile_in(dir)?,
+                read: 0,
+                end: 0,
+                bytes: Vec::new(),
+            });
+        }
+        if let Some(staged) = self.staged.as_mut() {
+            let (pcm, _) = self.inner.pop_partial_slice(&mut scratch[..limit]);
+            staged.bytes.clear();
+            staged
+                .bytes
+                .extend(pcm.iter().flat_map(|sample| sample.to_le_bytes()));
+            staged.file.seek(SeekFrom::Start(staged.end))?;
+            staged.file.write_all(&staged.bytes)?;
+            staged.end += staged.bytes.len() as u64;
+        }
+        Ok(())
     }
 
     /// Drain up to `out.len()` samples, returning how many were written.
     pub fn pop_into(&mut self, out: &mut [f32]) -> usize {
+        self.drain_into(out, false).unwrap_or(0)
+    }
+
+    /// Drain staged and in-memory PCM in order, stopping at each new missing
+    /// span so the caller can record it before processing its silence.
+    pub fn pop_capture_into(&mut self, out: &mut [f32]) -> io::Result<usize> {
+        self.drain_into(out, true)
+    }
+
+    fn drain_into(&mut self, out: &mut [f32], capture: bool) -> io::Result<usize> {
         let count = self.slots().min(out.len());
         let mut written = 0;
         while written < count {
             let out = &mut out[written..count];
-            let gap = self.silence.peek().ok().copied();
+            let gap = self.next_gap();
+            if capture
+                && gap.is_some_and(|gap| {
+                    gap.missing
+                        && gap.start == self.read_samples
+                        && gap.end > self.reported_missing_end
+                })
+            {
+                break;
+            }
             let boundary = gap.map_or(u64::MAX, |gap| gap.start);
             let took = if let Some(gap) = gap.filter(|gap| gap.start <= self.read_samples) {
                 let left = usize::try_from(gap.end - self.read_samples).unwrap_or(usize::MAX);
                 let take = left.min(out.len());
                 out[..take].fill(0.0);
-                if take == left {
+                if u64::try_from(take).unwrap_or(0) == gap.end - self.read_samples {
                     let _ = self.silence.pop();
                 }
                 take
@@ -338,7 +499,23 @@ impl RingConsumer {
                 let before_gap =
                     usize::try_from(boundary - self.read_samples).unwrap_or(usize::MAX);
                 let take = before_gap.min(out.len());
-                self.inner.pop_partial_slice(&mut out[..take]).0.len()
+                if capture && let Some(staged) = self.staged.as_mut() {
+                    let take = take
+                        .min(usize::try_from((staged.end - staged.read) / 4).unwrap_or(usize::MAX));
+                    staged.bytes.resize(take * 4, 0);
+                    staged.file.seek(SeekFrom::Start(staged.read))?;
+                    staged.file.read_exact(&mut staged.bytes)?;
+                    for (sample, bytes) in out.iter_mut().zip(staged.bytes.as_chunks::<4>().0) {
+                        *sample = f32::from_le_bytes(*bytes);
+                    }
+                    staged.read += staged.bytes.len() as u64;
+                    if staged.read == staged.end {
+                        self.staged = None;
+                    }
+                    take
+                } else {
+                    self.inner.pop_partial_slice(&mut out[..take]).0.len()
+                }
             };
             if took == 0 {
                 break;
@@ -346,7 +523,7 @@ impl RingConsumer {
             written += took;
             self.read_samples += took as u64;
         }
-        written
+        Ok(written)
     }
 
     /// Samples the producer dropped because this half could not keep up.
@@ -364,7 +541,7 @@ impl RingConsumer {
     /// Samples ready to read.
     #[must_use]
     pub fn slots(&self) -> usize {
-        let published = self.published_samples.load(Ordering::Acquire);
+        let (_, published) = self.published_boundary();
         usize::try_from(published - self.read_samples).unwrap_or(usize::MAX)
     }
 
@@ -436,11 +613,80 @@ impl GenerationRing {
             .next
             .take()
     }
+
+    /// Stage available PCM before the retired generation has finished writing.
+    pub fn stage_replacement(&self, dir: &Path, scratch: &mut [f32]) -> io::Result<()> {
+        if let Some(consumer) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next
+            .as_mut()
+        {
+            consumer.stage_pcm(dir, scratch)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod generation_tests {
     use super::*;
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(256))]
+        #[test]
+        fn staged_capture_accounts_for_every_sample(
+            events in proptest::collection::vec((0..5u8, 1..20usize), 1..350)
+        ) {
+            let (mut producer, mut consumer) = AudioRing::with_capacity_frames(16);
+            let directory = tempfile::tempdir().map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            let mut expected = Vec::new();
+            let mut received = Vec::new();
+            let mut expected_missing = 0;
+            let mut received_missing = 0;
+            let mut scratch = [0.0; 32];
+            producer.push_missing_audio(0);
+            for (i, (kind, size)) in events.into_iter().enumerate() {
+                match kind {
+                    0 | 1 => {
+                        producer.push_missing_audio(size as u64);
+                        expected.resize(expected.len() + size, 0.0);
+                        expected_missing += size as u64;
+                    }
+                    2 => {
+                        let pcm = vec![i as f32 + 1.0; size];
+                        let accepted = producer.push_capture_block(&pcm, i as u64, i as u64, 0);
+                        if accepted == size {
+                            expected.extend(pcm);
+                        } else {
+                            proptest::prop_assert_eq!(accepted, 0);
+                            expected.resize(expected.len() + size, 0.0);
+                            expected_missing += size as u64;
+                        }
+                    }
+                    3 => consumer.stage_pcm(directory.path(), &mut scratch[..size])
+                        .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?,
+                    _ => {
+                        received_missing += consumer.take_missing_audio().unwrap_or(0);
+                        let n = consumer.pop_capture_into(&mut scratch[..size])
+                            .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+                        received.extend_from_slice(&scratch[..n]);
+                    }
+                }
+            }
+            drop(producer);
+            while consumer.slots() > 0 {
+                received_missing += consumer.take_missing_audio().unwrap_or(0);
+                let n = consumer.pop_capture_into(&mut scratch)
+                    .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+                proptest::prop_assert!(n > 0);
+                received.extend_from_slice(&scratch[..n]);
+            }
+            proptest::prop_assert_eq!(received_missing, expected_missing);
+            proptest::prop_assert_eq!(received, expected);
+        }
+    }
 
     #[test]
     fn a_long_silence_gap_preserves_order_without_using_pcm_slots() {
