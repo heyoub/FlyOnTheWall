@@ -1,60 +1,63 @@
 //! Test support for crates that drive `fotw-speechd-fake` (feature `testing`).
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-/// `target/<profile>/fotw-speechd-fake`, up to date with its source.
+/// The path to `fotw-speechd-fake`, up to date with its source.
 ///
-/// Cargo builds a dependency's binaries only for that crate's own tests, so a
-/// test elsewhere finds whatever fake an earlier build left behind, which can
-/// predate the protocol it is testing. This asks cargo to build it once per
-/// test process, with the test binary's own profile; cargo makes that a
-/// no-op when the fake is already fresh.
+/// Tests in dependent crates build the fixture once per process and use the
+/// reported executable path. The fixture runs as a separate process and only
+/// shares the wire protocol, so it always builds with the `dev` profile.
 ///
 /// With `FOTW_SPEECHD_FAKE_BIN` set, that prebuilt fake is used instead, made
-/// absolute, and cargo is not run: for test binaries run where there is no cargo or
-/// source build, such as a test archive built on another machine. On Windows
-/// it must name the `.exe`. Whoever sets it is responsible for the fake
-/// matching the tests.
+/// absolute, without invoking a build. This also works for test archives run
+/// without the source checkout. On Windows it must name the `.exe`. Whoever
+/// sets it is responsible for the fake matching the tests.
 ///
 /// # Panics
-/// If `FOTW_SPEECHD_FAKE_BIN` names no file (or, on Windows, no `.exe`), if
-/// cargo cannot build the fake, or if the test binary is not where cargo puts
-/// test binaries (`target/<profile>/deps/`).
+/// If `FOTW_SPEECHD_FAKE_BIN` names no file (or, on Windows, no `.exe`), or
+/// if the build fails or does not report an existing fixture executable.
 pub fn fake_helper() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         if let Some(prebuilt) = std::env::var_os("FOTW_SPEECHD_FAKE_BIN") {
             return prebuilt_fake(prebuilt, cfg!(windows));
         }
-        let exe = std::env::current_exe().expect("the test binary's path");
-        let profile_dir = exe
-            .parent()
-            .and_then(Path::parent)
-            .expect("a test binary under target/<profile>/deps/");
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let mut build = Command::new(cargo);
-        build.args([
-            "build",
-            "--quiet",
-            "-p",
-            "fotw-speechd-client",
-            "--bin",
-            "fotw-speechd-fake",
-        ]);
-        match profile_dir.file_name().and_then(|name| name.to_str()) {
-            Some("debug") | None => {}
-            Some("release") => {
-                build.arg("--release");
+        let output = Command::new(cargo)
+            .args([
+                "build",
+                "--quiet",
+                "--profile",
+                "dev",
+                "--message-format=json-render-diagnostics",
+                "-p",
+                "fotw-speechd-client",
+                "--bin",
+                "fotw-speechd-fake",
+            ])
+            .stderr(Stdio::inherit())
+            .output()
+            .unwrap_or_else(|error| panic!("could not start the fixture build: {error}"));
+        assert!(
+            output.status.success(),
+            "could not build fotw-speechd-fake: {}",
+            output.status
+        );
+        let Some(path) = output.stdout.split(|&byte| byte == b'\n').find_map(|line| {
+            let message = serde_json::from_slice::<Value>(line).ok()?;
+            if message.get("reason")?.as_str()? == "compiler-artifact"
+                && message.pointer("/target/name")?.as_str()? == "fotw-speechd-fake"
+                && message.pointer("/target/kind/0")?.as_str()? == "bin"
+            {
+                return message.get("executable")?.as_str().map(PathBuf::from);
             }
-            Some(profile) => {
-                build.args(["--profile", profile]);
-            }
-        }
-        let status = build.status().expect("run cargo");
-        assert!(status.success(), "could not build fotw-speechd-fake");
-        let path = profile_dir.join("fotw-speechd-fake");
+            None
+        }) else {
+            panic!("build did not report a fotw-speechd-fake executable");
+        };
         assert!(path.is_file(), "no fake helper at {}", path.display());
         path
     })
