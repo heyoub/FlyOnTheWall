@@ -29,9 +29,7 @@ impl CleanupState {
 
 /// Everything that can go wrong opening, starting, or running a tap.
 ///
-/// Deliberately platform-neutral: an OS status code is carried as text in
-/// [`TapError::Platform`] rather than as an `OSStatus`/`HRESULT` type, because
-/// nothing above the seam may learn what OS it is running on.
+/// Deliberately platform-neutral: native status codes are diagnostic text.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TapError {
@@ -62,6 +60,10 @@ pub enum TapError {
     /// should rebuild rather than fail the recording.
     #[error("device invalidated: {0}")]
     DeviceInvalidated(TapId),
+
+    /// A running capture worker ended after a fatal error. Rebuild the tap.
+    #[error("capture worker stopped: {0}")]
+    CaptureWorkerStopped(String),
 
     /// A callback no longer matches the negotiated stream format. This unit
     /// variant can be reported from the audio thread without allocating.

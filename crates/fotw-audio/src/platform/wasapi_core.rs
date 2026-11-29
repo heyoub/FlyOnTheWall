@@ -415,8 +415,7 @@ impl ClockBridge {
 /// What the capture thread must deliver for one packet, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Mapped {
-    /// Zero frames to deliver *before* the packet to cover a device-position
-    /// gap. 0 when there was no gap.
+    /// Zero frames to deliver before the packet to keep the timeline continuous.
     pub pad_frames: u64,
     /// Stamp of the first padded frame (meaningless when `pad_frames == 0`).
     pub pad_ts: CaptureTimestamp,
@@ -459,6 +458,7 @@ pub(crate) const STAMP_TOLERANCE_NS: u64 = 25_000_000;
 struct Anchor {
     host: u64,
     delivered: u64,
+    read_ns: u64,
 }
 
 /// How one device stamp relates to the timeline.
@@ -475,7 +475,7 @@ enum Verdict {
 }
 
 /// Per-stream timing state: turns packet metadata into seam timestamps and
-/// flags, and decides how much padding a device-position gap needs.
+/// flags, and measures gaps in the device position and loopback timeline.
 ///
 /// `device_frames` in the output is the count of frames *delivered* to the
 /// sink (padding included), exactly as on macOS — it never jumps, because the
@@ -524,6 +524,7 @@ pub(crate) struct PacketClock {
     anchor: Option<Anchor>,
     candidate: Option<Anchor>,
     offset: Option<i128>,
+    pad_loopback_pauses: bool,
 }
 
 impl PacketClock {
@@ -537,6 +538,14 @@ impl PacketClock {
             anchor: None,
             candidate: None,
             offset: None,
+            pad_loopback_pauses: false,
+        }
+    }
+
+    pub(crate) fn loopback(rate: u32) -> Self {
+        Self {
+            pad_loopback_pauses: true,
+            ..Self::new(rate)
         }
     }
 
@@ -599,9 +608,6 @@ impl PacketClock {
             }
         }
         self.expected_position = meta.device_position.checked_add(u64::from(meta.frames));
-        // Frames into the stream at which this packet's first frame lands.
-        let at = self.delivered + pad_frames;
-
         // ---- timestamp
         let now = bridge.host_after;
         let fresh_offset = bridge.offset();
@@ -624,6 +630,28 @@ impl PacketClock {
                 u64::try_from(ns).ok()
             })
             .filter(|host| *host <= now.saturating_add(MAX_FUTURE_NS));
+        if self.pad_loopback_pauses
+            && let (Some(h), Some(a)) = (device_host, self.anchor)
+        {
+            let at = self.delivered + pad_frames;
+            let elapsed = self.frames_ns(at.saturating_sub(a.delivered));
+            let missing = h.saturating_sub(self.project(a, at));
+            // An idle engine may stop advancing its device position. Require
+            // a usable stamp and enough elapsed read time to corroborate the
+            // extra gap. The usual stamp tolerance absorbs packet jitter.
+            let idle = now.saturating_sub(a.read_ns).saturating_sub(elapsed);
+            if missing > STAMP_TOLERANCE_NS
+                && missing <= idle.saturating_add(STAMP_TOLERANCE_NS)
+                && now.saturating_sub(h) <= MAX_PACKET_AGE_NS
+            {
+                let frames =
+                    (u128::from(missing) * u128::from(self.rate) + 500_000_000) / 1_000_000_000;
+                pad_frames += u64::try_from(frames).unwrap_or(u64::MAX);
+                flags |= FrameFlags::DISCONTINUITY;
+            }
+        }
+        // Frames into the stream at which this packet's first frame lands.
+        let at = self.delivered + pad_frames;
         let deviation_ns = device_host
             .zip(self.anchor)
             .map(|(h, a)| self.project(a, at).abs_diff(h));
@@ -649,6 +677,7 @@ impl PacketClock {
                 self.anchor = Some(Anchor {
                     host: h,
                     delivered: at,
+                    read_ns: now,
                 });
                 self.candidate = None;
                 match floor {
@@ -663,6 +692,7 @@ impl PacketClock {
                 self.candidate = Some(Anchor {
                     host: h,
                     delivered: at,
+                    read_ns: now,
                 });
                 flags |= FrameFlags::TIMESTAMP_ERROR;
                 estimate.max(floor.unwrap_or(0))
@@ -845,10 +875,16 @@ pub(crate) fn deliver(
     let channels = layout.channels.max(1);
     let chunk_frames = (scratch.len() / channels).max(1) as u64;
 
-    // 1. Padding for a device-position gap, before the packet. Counted per
-    // chunk as it is delivered, so the counter is exact even if the sink
-    // unwinds part-way.
+    // 1. Padding precedes the next packet. Sinks can queue a span of silence
+    // instead of receiving a burst of zeros that may overrun their buffers.
+    // The fallback counts each chunk as it is delivered, even during unwind.
     let mut done = 0;
+    if mapped.pad_frames > 0
+        && sink.on_silence_gap(mapped.pad_frames.saturating_mul(channels as u64))
+    {
+        CaptureCounters::add(&c.padded_frames, mapped.pad_frames);
+        done = mapped.pad_frames;
+    }
     while done < mapped.pad_frames {
         let n = (mapped.pad_frames - done).min(chunk_frames) as usize;
         let buf = &mut scratch[..n * channels];
@@ -1000,9 +1036,9 @@ pub(crate) enum StartWait {
 /// The error `start()` reports when its capture thread did not answer.
 pub(crate) fn start_failure(wait: StartWait) -> TapError {
     match wait {
-        StartWait::TimedOut => {
-            TapError::platform("the stream did not start within 5 s; the attempt was cancelled")
-        }
+        StartWait::TimedOut => TapError::platform(
+            "the stream did not report starting within 5 s; cancellation was requested. +             Another start for this audio leg is blocked until the worker exits",
+        ),
         StartWait::Disconnected(Err(message)) => TapError::platform(format!(
             "the WASAPI capture thread panicked while starting: {message}"
         )),
@@ -1554,6 +1590,75 @@ mod tests {
     }
 
     #[test]
+    fn qpc_pause_pads_contiguous_device_positions() {
+        let mut c = PacketClock::loopback(RATE);
+        c.map(
+            packet(0, 480, 1_000_000_000, 0),
+            bridge(990_000_000, 990_000_000),
+        );
+        let m = c.map(
+            packet(480, 480, 31_010_000_000, 0),
+            bridge(31_000_000_000, 31_000_000_000),
+        );
+        assert!(!m.outage);
+        assert_eq!(m.pad_frames, 30 * u64::from(RATE));
+        assert_eq!(m.pad_ts, CaptureTimestamp::new(480, 1_010_000_000));
+        assert_eq!(m.ts, CaptureTimestamp::new(1_440_480, 31_010_000_000));
+        assert_eq!(m.flags, FrameFlags::DISCONTINUITY);
+
+        let next = c.map(
+            packet(960, 480, 31_020_000_000, 0),
+            bridge(31_010_000_000, 31_010_000_000),
+        );
+        assert_eq!(next.ts, CaptureTimestamp::new(1_440_960, 31_020_000_000));
+        assert_eq!(next.pad_frames, 0);
+        assert!(next.flags.is_empty());
+    }
+
+    #[test]
+    fn a_loopback_pause_counts_a_device_position_gap_only_once() {
+        let mut c = PacketClock::loopback(RATE);
+        c.map(
+            packet(0, 480, 1_000_000_000, 0),
+            bridge(990_000_000, 990_000_000),
+        );
+        let m = c.map(
+            packet(5_280, 480, 2_010_000_000, 0),
+            bridge(2_000_000_000, 2_000_000_000),
+        );
+        assert_eq!(m.pad_frames, u64::from(RATE));
+        assert_eq!(m.ts, CaptureTimestamp::new(48_480, 2_010_000_000));
+    }
+
+    #[test]
+    fn a_lone_forward_loopback_stamp_does_not_insert_silence() {
+        let mut c = PacketClock::loopback(RATE);
+        let m = run(
+            &mut c,
+            0,
+            &[
+                Step {
+                    captured: 1_000_000_000,
+                    arrival: 990_000_000,
+                    native: 0,
+                },
+                Step {
+                    captured: 1_060_000_000,
+                    arrival: 1_000_000_000,
+                    native: 0,
+                },
+                Step {
+                    captured: 1_020_000_000,
+                    arrival: 1_010_000_000,
+                    native: 0,
+                },
+            ],
+        );
+        assert!(m.iter().all(|packet| packet.pad_frames == 0));
+        assert_eq!(flagged(&m), vec![1]);
+    }
+
+    #[test]
     fn native_flags_map_one_to_one_and_stay_distinct() {
         let mut c = PacketClock::new(RATE);
         let silent = c.map(
@@ -1918,7 +2023,7 @@ mod tests {
         // position timeline by up to 9.98 ms, as if each pair carried the
         // time of the engine pass that produced it. Every second packet here
         // is stamped 20 us after the one before it, the next one back on time.
-        let mut c = PacketClock::new(RATE);
+        let mut c = PacketClock::loopback(RATE);
         let steps: Vec<Step> = (0..2_000u64)
             .map(|k| {
                 let on_time = 2_000_000_000 + k * PERIOD_NS + 19_900_000;
@@ -1935,6 +2040,7 @@ mod tests {
             })
             .collect();
         let m = run(&mut c, 0, &steps);
+        assert!(m.iter().all(|packet| packet.pad_frames == 0));
         assert_eq!(flagged(&m), Vec::<usize>::new());
         for (m, s) in m.iter().zip(&steps) {
             assert_eq!(m.ts.host_ns, s.captured);
@@ -2403,6 +2509,13 @@ mod tests {
             PendingStart::acquire(&SLOT).is_ok(),
             "retry was blocked after the worker exited"
         );
+    }
+
+    #[test]
+    fn start_timeout_explains_why_a_retry_can_remain_blocked() {
+        let error = start_failure(StartWait::TimedOut).to_string();
+        assert!(error.contains("5 s"), "{error}");
+        assert!(error.contains("until the worker exits"), "{error}");
     }
 
     #[test]

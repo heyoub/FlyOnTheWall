@@ -36,10 +36,8 @@
 //! like. So rather than inventing samples from the wall clock, the system tap
 //! opens a second, **render** stream on the same endpoint and keeps it filled
 //! with buffers released as `AUDCLNT_BUFFERFLAGS_SILENT` (digital zeros; it
-//! adds nothing audible to the mix). That keeps the engine running, so
-//! loopback keeps delivering *real* packets from the device clock through
-//! every quiet stretch — the timeline is the device's own, nothing is
-//! synthesised.
+//! adds nothing audible to the mix). That keeps the engine running so
+//! loopback can continue to deliver packets through quiet stretches.
 //! Costs, stated honestly: while recording, Fly appears as an audio session
 //! in the volume mixer and the endpoint counts as in use (which can hold off
 //! idle sleep). The keepalive is required: a system tap that cannot open it
@@ -52,14 +50,11 @@
 //! Until it is, `PlatformCaps::emits_silence_when_idle` says `false`, the
 //! safe value (see `windows/mod.rs`).
 //!
-//! Padding exists only for one narrower case: when the device position in
-//! `GetBuffer` jumps (a glitch the engine reports by position), the missing
-//! frames are delivered as zeros flagged `SILENT | DISCONTINUITY` so the leg's
-//! sample count keeps matching its timeline, and counted in
-//! [`CaptureStats::padded_frames`]. Gaps longer than ten seconds are not
-//! padded — those are outages, not glitches: the stream ends there and the
-//! tap reports [`TapError::DeviceInvalidated`], which the supervisor acts on
-//! at once by rebuilding (and so re-anchoring) the leg.
+//! Missing frames are padded before the next packet. A device-position jump
+//! over ten seconds still ends the stream as an invalidation. For loopback,
+//! the packet clock also uses corroborated host timestamps to cover idle
+//! pauses during which the device position barely advances. Recorders queue
+//! the length of the gap so even a long pause fits in a bounded buffer.
 //!
 //! Above the seam, padding looks exactly like captured silence: a silent
 //! packet that carries the engine's DATA_DISCONTINUITY bit (the first loopback
@@ -421,14 +416,14 @@ impl Job {
                 wasapi_core::report_panic(&mut *self.sink, &self.id, &message);
             }
             Exit::WaitFailed(error) => {
-                self.sink.on_error(TapError::platform(format!(
+                self.sink.on_error(TapError::CaptureWorkerStopped(format!(
                     "audio capture wait on {} failed (system error {error}, 0x{error:08X})",
                     self.id
                 )));
             }
             Exit::Fatal(hr) => {
-                self.sink.on_error(TapError::platform(format!(
-                    "WASAPI capture on {} failed (0x{:08X})",
+                self.sink.on_error(TapError::CaptureWorkerStopped(format!(
+                    "audio capture on {} failed (0x{:08X})",
                     self.id, hr as u32
                 )));
             }
@@ -712,7 +707,11 @@ impl Stream {
             encoding,
             block_align,
             buffer_frames,
-            clock: PacketClock::new(format.sample_rate_hz),
+            clock: if matches!(leg, Leg::Loopback) {
+                PacketClock::loopback(format.sample_rate_hz)
+            } else {
+                PacketClock::new(format.sample_rate_hz)
+            },
             packet_bytes: vec![0; packet_capacity],
             scratch: vec![0.0; samples],
             reason,
@@ -724,6 +723,12 @@ impl Stream {
     }
 
     fn start(&self, tap: &TapId, stop: &AtomicBool) -> Result<(), TapError> {
+        // The deadline may pass between either final stop load and its native
+        // call, or while the call runs. The caller can request cancellation
+        // but cannot revoke a call at that boundary. The worker stops any
+        // started clients without delivering samples unless startup was
+        // accepted. A native call that never returns keeps the slot reserved
+        // for this leg until process exit.
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }

@@ -48,6 +48,13 @@ fn setup_behavior(
     fail_at: Option<usize>,
     emit_during_stop: bool,
 ) -> (CaptureSupervisor, Arc<ManualClock>, Callbacks, SinkHandle) {
+    setup_config(SupervisorConfig::default(), fail_at, emit_during_stop)
+}
+fn setup_config(
+    config: SupervisorConfig,
+    fail_at: Option<usize>,
+    emit_during_stop: bool,
+) -> (CaptureSupervisor, Arc<ManualClock>, Callbacks, SinkHandle) {
     let clock = ManualClock::new();
     let callbacks: Callbacks = Arc::default();
     let factory = callbacks.clone();
@@ -55,7 +62,7 @@ fn setup_behavior(
     let downstream = sink.clone();
     let mut generation = 0;
     let supervisor = CaptureSupervisor::new(
-        SupervisorConfig::default(),
+        config,
         clock.clone(),
         move || {
             let fail_start = fail_at == Some(generation);
@@ -70,6 +77,45 @@ fn setup_behavior(
         move || downstream.sink(),
     );
     (supervisor, clock, callbacks, sink)
+}
+#[test]
+fn a_dead_capture_worker_rebuilds_and_reports_the_failure() {
+    use fotw_audio::supervisor::DeliveryState;
+
+    let caps = fotw_audio::PlatformCaps {
+        emits_silence_when_idle: false,
+        ..fotw_audio::PlatformCaps::default()
+    };
+    let (mut supervisor, clock, callbacks, downstream) =
+        setup_config(SupervisorConfig::system_mix(&caps), None, false);
+    assert!(supervisor.start().is_ok());
+    let mut activity = TapActivity::default();
+    for count in 1..=23 {
+        clock.advance(Duration::from_millis(500));
+        if let Some(sink) = callbacks.lock().unwrap().first_mut() {
+            emit(&mut **sink);
+        }
+        activity = TapActivity::new(count, 0, count);
+        assert_eq!(
+            supervisor.poll(activity, &OutputActivity::Unknown),
+            PollOutcome::Healthy
+        );
+    }
+    assert_eq!(supervisor.recovery_status().state, DeliveryState::Healthy);
+    if let Some(mut worker) = callbacks.lock().unwrap().pop() {
+        worker.on_error(TapError::CaptureWorkerStopped(
+            "capture wait failed (system error 6)".into(),
+        ));
+    }
+    assert_eq!(
+        supervisor.poll(activity, &OutputActivity::Unknown),
+        PollOutcome::Rebuilt
+    );
+    assert_ne!(supervisor.recovery_status().state, DeliveryState::Healthy);
+    assert_eq!(downstream.samples().len(), 23);
+    assert!(supervisor.drain_events().iter().any(|event| {
+        event.is_user_visible() && event.user_message().contains("system error 6")
+    }));
 }
 fn emit(sink: &mut dyn FrameSink) {
     sink.on_frames(

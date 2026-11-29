@@ -77,8 +77,8 @@
 //! frame progress with audible evidence releases quarantine, but a brief burst
 //! from a flapping device cannot reset the budget.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::clock::Clock;
@@ -114,7 +114,7 @@ pub enum GapReason {
     DeviceChanged,
     /// The time spent tearing the old tap down and building the new one.
     RebuildWindow,
-    /// A callback explicitly reported an invalidated device or stream format.
+    /// A callback explicitly reported that its tap can no longer deliver.
     CallbackFault,
     /// The optional source could not be opened or started at recording startup.
     InitiallyUnavailable,
@@ -195,6 +195,13 @@ impl CaptureGap {
 /// Something the layer above needs to know, and usually the user too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthEvent {
+    /// A running capture worker ended with a diagnostic.
+    CaptureWorkerStopped {
+        /// Which tap.
+        tap: TapId,
+        /// Why the worker stopped.
+        error: String,
+    },
     /// A stall was detected and recovery is starting.
     ///
     /// Not shown to the user on its own — the recovery may be invisible and
@@ -288,7 +295,8 @@ impl HealthEvent {
     #[must_use]
     pub const fn is_user_visible(&self) -> bool {
         match self {
-            Self::Recovered { .. }
+            Self::CaptureWorkerStopped { .. }
+            | Self::Recovered { .. }
             | Self::DeliveryConfirmed { .. }
             | Self::GaveUp { .. }
             | Self::RecoveryIneffective { .. }
@@ -309,6 +317,7 @@ impl HealthEvent {
     #[must_use]
     pub fn user_message(&self) -> String {
         match self {
+            Self::CaptureWorkerStopped { error, .. } => format!("Audio capture stopped: {error}"),
             Self::StallDetected { fault, .. } => format!("Audio capture stalled: {fault}."),
             Self::DeviceChanged {
                 changes, rebuilt, ..
@@ -536,6 +545,7 @@ const NO_CALLBACK_FAULT: u64 = u64::MAX;
 struct FaultObservingSink {
     inner: Box<dyn FrameSink>,
     fault: Arc<AtomicU64>,
+    worker_error: Arc<Mutex<Option<String>>>,
     active: Arc<AtomicBool>,
     clock: Arc<dyn Clock>,
 }
@@ -547,11 +557,28 @@ impl FrameSink for FaultObservingSink {
             self.inner.on_frames(pcm, ts, flags);
         }
     }
+    fn on_silence_gap(&mut self, samples: u64) -> bool {
+        !self.active.load(Ordering::Acquire)
+            || self.fault.load(Ordering::Acquire) != NO_CALLBACK_FAULT
+            || self.inner.on_silence_gap(samples)
+    }
+
     fn on_error(&mut self, error: TapError) {
         if !self.active.load(Ordering::Acquire) {
             return;
         }
-        if error.is_transient_device_fault() {
+        let worker_stopped = if let TapError::CaptureWorkerStopped(message) = &error {
+            // This error is sent during worker teardown, off the callback path.
+            let mut pending = self
+                .worker_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.get_or_insert_with(|| message.clone());
+            true
+        } else {
+            false
+        };
+        if worker_stopped || error.is_transient_device_fault() {
             let _ = self.fault.compare_exchange(
                 NO_CALLBACK_FAULT,
                 self.clock.now_ns().min(NO_CALLBACK_FAULT - 1),
@@ -609,6 +636,7 @@ pub struct CaptureSupervisor {
     open: OpenFn,
     make_sink: SinkFn,
     callback_fault: Arc<AtomicU64>,
+    worker_error: Arc<Mutex<Option<String>>>,
     callback_active: Arc<AtomicBool>,
     tap: Option<Box<dyn AudioTap>>,
     format: Option<StreamFormat>,
@@ -670,6 +698,7 @@ impl CaptureSupervisor {
             open: Box::new(open),
             make_sink: Box::new(make_sink),
             callback_fault: Arc::new(AtomicU64::new(NO_CALLBACK_FAULT)),
+            worker_error: Arc::default(),
             callback_active: Arc::new(AtomicBool::new(false)),
             tap: None,
             format: None,
@@ -697,9 +726,11 @@ impl CaptureSupervisor {
         self.retire_callbacks();
         self.callback_active = Arc::new(AtomicBool::new(true));
         self.callback_fault = Arc::new(AtomicU64::new(NO_CALLBACK_FAULT));
+        self.worker_error = Arc::default();
         Box::new(FaultObservingSink {
             inner: (self.make_sink)(),
             fault: Arc::clone(&self.callback_fault),
+            worker_error: Arc::clone(&self.worker_error),
             active: Arc::clone(&self.callback_active),
             clock: Arc::clone(&self.clock),
         })
@@ -1094,6 +1125,17 @@ impl CaptureSupervisor {
     ) -> PollOutcome {
         let fault_at = self.callback_fault.load(Ordering::Acquire);
         if fault_at != NO_CALLBACK_FAULT {
+            if let Some(error) = self
+                .worker_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                self.events.push(HealthEvent::CaptureWorkerStopped {
+                    tap: self.config.id.clone(),
+                    error,
+                });
+            }
             self.health_confirmed = false;
             self.healthy_since_ns = None;
             self.previous_delivery = None;

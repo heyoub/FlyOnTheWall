@@ -19,6 +19,15 @@ use rtrb::{Consumer, Producer, RingBuffer};
 #[derive(Debug)]
 pub struct AudioRing;
 
+/// A run of zeros in the logical sample stream. It uses no PCM slots.
+#[derive(Debug, Clone, Copy)]
+struct SilenceRun {
+    start: u64,
+    end: u64,
+}
+
+const SILENCE_RUN_CAPACITY: usize = 64;
+
 /// Latest callback timing mapped to this generation's accepted PCM samples.
 ///
 /// This is a monitoring snapshot, not a timestamp for an arbitrary pump chunk.
@@ -106,21 +115,28 @@ impl AudioRing {
     #[must_use]
     pub fn with_capacity_frames(frames: usize) -> (RingProducer, RingConsumer) {
         let (producer, consumer) = RingBuffer::<f32>::new(frames);
+        let (silence_producer, silence_consumer) = RingBuffer::new(SILENCE_RUN_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let clock = Arc::new(ClockMailbox::default());
+        let published_samples = Arc::new(AtomicU64::new(0));
         (
             RingProducer {
                 inner: producer,
+                silence: silence_producer,
                 dropped: Arc::clone(&dropped),
                 clock: Arc::clone(&clock),
+                published_samples: Arc::clone(&published_samples),
                 accepted_samples: 0,
                 clock_sequence: 0,
                 timing_faults: 0,
             },
             RingConsumer {
                 inner: consumer,
+                silence: silence_consumer,
                 dropped,
                 clock,
+                published_samples,
+                read_samples: 0,
             },
         )
     }
@@ -130,8 +146,10 @@ impl AudioRing {
 #[derive(Debug)]
 pub struct RingProducer {
     inner: Producer<f32>,
+    silence: Producer<SilenceRun>,
     dropped: Arc<AtomicU64>,
     clock: Arc<ClockMailbox>,
+    published_samples: Arc<AtomicU64>,
     accepted_samples: u64,
     clock_sequence: u64,
     timing_faults: u64,
@@ -150,12 +168,38 @@ impl RingProducer {
         // (what was taken, what did not fit).
         let (pushed, remainder) = self.inner.push_partial_slice(block);
         let took = pushed.len();
-        self.accepted_samples = self.accepted_samples.saturating_add(took as u64);
+        self.publish_samples(took as u64);
         if !remainder.is_empty() {
             self.dropped
                 .fetch_add(remainder.len() as u64, Ordering::Relaxed);
         }
         took
+    }
+
+    /// Queue unwritten interleaved samples ahead of later PCM writes without
+    /// consuming PCM slots. A full marker queue counts the gap as dropped.
+    pub fn push_silence_gap(&mut self, samples: u64) {
+        if samples == 0 {
+            return;
+        }
+        let gap = SilenceRun {
+            start: self.accepted_samples,
+            end: self.accepted_samples.saturating_add(samples),
+        };
+        if self.silence.push(gap).is_ok() {
+            self.publish_samples(samples);
+        } else {
+            self.dropped.fetch_add(samples, Ordering::Relaxed);
+        }
+    }
+
+    fn publish_samples(&mut self, count: u64) {
+        self.accepted_samples = self.accepted_samples.saturating_add(count);
+        // Publish after either kind of queue write. The reader snapshots this
+        // cursor before looking at the queues, so it cannot read later PCM
+        // before a preceding silence marker is visible.
+        self.published_samples
+            .store(self.accepted_samples, Ordering::Release);
     }
 
     /// Copy a complete callback or drop/count the entire callback.
@@ -236,8 +280,11 @@ impl RingProducer {
 #[derive(Debug)]
 pub struct RingConsumer {
     inner: Consumer<f32>,
+    silence: Consumer<SilenceRun>,
     dropped: Arc<AtomicU64>,
     clock: Arc<ClockMailbox>,
+    published_samples: Arc<AtomicU64>,
+    read_samples: u64,
 }
 
 impl RingConsumer {
@@ -251,8 +298,33 @@ impl RingConsumer {
     }
     /// Drain up to `out.len()` samples, returning how many were written.
     pub fn pop_into(&mut self, out: &mut [f32]) -> usize {
-        let (popped, _unfilled) = self.inner.pop_partial_slice(out);
-        popped.len()
+        let count = self.slots().min(out.len());
+        let mut written = 0;
+        while written < count {
+            let out = &mut out[written..count];
+            let gap = self.silence.peek().ok().copied();
+            let boundary = gap.map_or(u64::MAX, |gap| gap.start);
+            let took = if let Some(gap) = gap.filter(|gap| gap.start <= self.read_samples) {
+                let left = usize::try_from(gap.end - self.read_samples).unwrap_or(usize::MAX);
+                let take = left.min(out.len());
+                out[..take].fill(0.0);
+                if take == left {
+                    let _ = self.silence.pop();
+                }
+                take
+            } else {
+                let before_gap =
+                    usize::try_from(boundary - self.read_samples).unwrap_or(usize::MAX);
+                let take = before_gap.min(out.len());
+                self.inner.pop_partial_slice(&mut out[..take]).0.len()
+            };
+            if took == 0 {
+                break;
+            }
+            written += took;
+            self.read_samples += took as u64;
+        }
+        written
     }
 
     /// Samples the producer dropped because this half could not keep up.
@@ -270,7 +342,8 @@ impl RingConsumer {
     /// Samples ready to read.
     #[must_use]
     pub fn slots(&self) -> usize {
-        self.inner.slots()
+        let published = self.published_samples.load(Ordering::Acquire);
+        usize::try_from(published - self.read_samples).unwrap_or(usize::MAX)
     }
 
     /// True when the producer has been dropped.
@@ -346,6 +419,43 @@ impl GenerationRing {
 #[cfg(test)]
 mod generation_tests {
     use super::*;
+
+    #[test]
+    fn a_long_silence_gap_preserves_order_without_using_pcm_slots() {
+        let (mut producer, mut consumer) = AudioRing::with_capacity_frames(4);
+        let mut out = [1.0; 4];
+        let gap_samples = 30 * 48_000 * 2;
+        assert_eq!(producer.push_complete_block(&[0.1, 0.2]), 2);
+        producer.push_silence_gap(gap_samples);
+        assert_eq!(producer.slots(), 2);
+        assert_eq!(producer.push_capture_block(&[0.3, 0.4], 1_440_001, 0, 2), 2);
+        assert_eq!(
+            consumer.capture_observation().map(|obs| obs.sample_start),
+            Some(gap_samples + 2)
+        );
+        assert_eq!(consumer.slots() as u64, gap_samples + 4);
+        assert_eq!(consumer.pop_into(&mut out), 4);
+        assert_eq!(out, [0.1, 0.2, 0.0, 0.0]);
+
+        let mut remaining = gap_samples - 2;
+        let mut silence = [1.0; 8192];
+        while remaining > 0 {
+            let take = remaining.min(silence.len() as u64) as usize;
+            assert_eq!(consumer.pop_into(&mut silence[..take]), take);
+            assert!(silence[..take].iter().all(|&sample| sample == 0.0));
+            remaining -= take as u64;
+        }
+        assert_eq!(consumer.pop_into(&mut out), 2);
+        assert_eq!(&out[..2], &[0.3, 0.4]);
+        producer.push_silence_gap(2);
+        producer.push_silence_gap(1);
+        assert_eq!(producer.push_complete_block(&[0.5]), 1);
+        assert_eq!(consumer.pop_into(&mut out), 4);
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(consumer.slots(), 0);
+        assert_eq!(consumer.dropped_frames(), 0);
+    }
+
     #[test]
     fn interrupted_clock_publication_defers_instead_of_returning_old_or_torn_fields() {
         let mailbox = ClockMailbox::default();

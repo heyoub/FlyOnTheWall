@@ -438,6 +438,11 @@ impl FrameSink for RingSink {
             .push_capture_block(pcm, ts.device_frames, ts.host_ns, flags.bits());
     }
 
+    fn on_silence_gap(&mut self, samples: u64) -> bool {
+        self.producer.push_silence_gap(samples);
+        true
+    }
+
     fn on_error(&mut self, _e: TapError) {}
 }
 
@@ -528,6 +533,13 @@ impl FrameSink for SupervisedSink {
         if let Some(producer) = self.producer.as_mut() {
             let _ = producer.push_capture_block(pcm, ts.device_frames, ts.host_ns, flags.bits());
         }
+    }
+
+    fn on_silence_gap(&mut self, samples: u64) -> bool {
+        if let Some(producer) = self.producer.as_mut() {
+            producer.push_silence_gap(samples);
+        }
+        true
     }
 
     fn on_error(&mut self, _e: TapError) {}
