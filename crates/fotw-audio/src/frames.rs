@@ -50,8 +50,13 @@ impl CaptureTimestamp {
     }
 }
 
-/// Per-buffer conditions, with the WASAPI-compatible bit values from
-/// docs/REQUIREMENTS.md 6.5.
+/// Per-buffer conditions, with the bit values from docs/REQUIREMENTS.md 6.5.
+///
+/// These are the seam's own values, not WASAPI's: `AUDCLNT_BUFFERFLAGS_SILENT`
+/// is `0x2` and `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` is `0x1`, the reverse
+/// of [`SILENT`](Self::SILENT) and [`DISCONTINUITY`](Self::DISCONTINUITY) here
+/// (only `TIMESTAMP_ERROR = 0x4` coincides). A backend maps its native flags;
+/// the Windows one does so in `platform/wasapi_core.rs`.
 ///
 /// Hand-rolled rather than pulled from `bitflags` so the seam keeps a single
 /// third-party dependency; the surface is the subset of the `bitflags` API the

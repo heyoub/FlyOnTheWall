@@ -366,8 +366,18 @@ pub fn record(root: PathBuf, seconds: u64, system_scope: SystemScope) -> Result<
         }
     }
 
+    if system_total == 0 && cfg!(windows) {
+        return Err("loopback capture delivered no buffers from the default output".into());
+    }
     if system_total == 0 {
         return Err("the IOProc never fired — the tap was not registered".into());
+    }
+    if system_silent == system_total && cfg!(windows) {
+        return Err(format!(
+            "every one of {system_total} buffers was digitally silent.\n  \
+             Nothing was playing on the default output; Windows needs no \
+             permission for system audio."
+        ));
     }
     if system_silent == system_total {
         return Err(format!(

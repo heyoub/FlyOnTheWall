@@ -324,6 +324,14 @@ pub enum LegAudio {
     Audible,
 }
 
+/// Diagnostic for a system leg made entirely of digital silence.
+const SILENT_SYSTEM_CAUSE: &str = if cfg!(windows) {
+    "nothing was playing on the default output"
+} else {
+    "either nothing was playing, or system-audio capture was \
+     denied (macOS answers a denial with silence, not an error)"
+};
+
 /// The counters one leg's [`RingSink`] bumps on the audio thread, and the
 /// session's own handle on them.
 ///
@@ -2218,8 +2226,7 @@ async fn run_unsupervised(
                     "a muted, denied or dead microphone, so this meeting has \
                      none of the near end"
                 } else {
-                    "either nothing was playing, or system-audio capture was \
-                     denied (macOS answers a denial with silence, not an error)"
+                    SILENT_SYSTEM_CAUSE
                 }
             )),
         }
@@ -2662,8 +2669,7 @@ pub async fn run_supervised(
                     "a muted, denied or dead microphone, so this meeting has \
                      none of the near end"
                 } else {
-                    "either nothing was playing, or system-audio capture was \
-                     denied (macOS answers a denial with silence, not an error)"
+                    SILENT_SYSTEM_CAUSE
                 }
             )),
         }

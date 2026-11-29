@@ -26,3 +26,20 @@ cidre = { version = "=0.20.0", default-features = false, features = [
 
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSString", "NSURL"] }
+
+# WASAPI and COM bindings are needed only on Windows.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "=0.62.2", default-features = false, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_Media_Multimedia",
+  "Win32_System_Com",
+  "Win32_System_Performance",
+  "Win32_System_Threading",
+] }
+# Already in the graph through `windows`; named directly only because the
+# `#[implement]` macro (the COM callback objects in platform/windows/) expands
+# to `::windows_core` paths. Same version, same pin.
+windows-core = { version = "=0.62.2", default-features = false }
