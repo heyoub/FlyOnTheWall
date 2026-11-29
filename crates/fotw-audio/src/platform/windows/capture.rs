@@ -82,7 +82,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ::windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+use ::windows::Win32::Foundation::{GetLastError, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use ::windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AudioSessionDisconnectReason, AudioSessionState,
@@ -339,6 +339,7 @@ enum Exit {
     Outage,
     /// The loop unwound: a panic in the sink (or, by a bug, in the core).
     Panicked(String),
+    WaitFailed(u32),
     Fatal(i32),
 }
 
@@ -403,6 +404,12 @@ impl Job {
             }
             Exit::Panicked(message) => {
                 wasapi_core::report_panic(&mut *self.sink, &self.id, &message);
+            }
+            Exit::WaitFailed(error) => {
+                self.sink.on_error(TapError::platform(format!(
+                    "audio capture wait on {} failed (system error {error}, 0x{error:08X})",
+                    self.id
+                )));
             }
             Exit::Fatal(hr) => {
                 self.sink.on_error(TapError::platform(format!(
@@ -750,6 +757,9 @@ impl Stream {
                 let woke = unsafe { WaitForSingleObject(self.stream.event().0, WAIT_MS) };
                 if woke == WAIT_TIMEOUT {
                     CaptureCounters::add(&c.wait_timeouts, 1);
+                } else if woke == WAIT_FAILED {
+                    // SAFETY: read this thread's error immediately after the failed wait.
+                    return Exit::WaitFailed(unsafe { GetLastError() }.0);
                 } else if woke != WAIT_OBJECT_0 {
                     return Exit::Fatal(woke.0 as i32);
                 }

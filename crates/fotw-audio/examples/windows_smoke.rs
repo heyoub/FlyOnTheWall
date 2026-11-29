@@ -14,10 +14,19 @@
 //! the system leg (tone window vs quiet windows), the backend counters, and how
 //! long `stop()` took.
 //!
-//! *watch*: runs both legs under the real `CaptureSupervisor` (the recovery the
-//! daemon uses) and prints health events, platform events and per-second
-//! counters, for the device unplug / default switch / format change checks in
-//! HUMAN_CHECKS.md.
+//! *watch*: runs both legs under `CaptureSupervisor` and prints health events,
+//! platform events and per-second counters. Run with `watch 120` and wait for
+//! both legs to start. In system sound settings, switch the default output and
+//! check that the system leg recovers and the mic counter keeps advancing.
+//! Switch the default input and verify the reverse. Unplug a selected device
+//! and check for a recovery on the replacement default. Change an active
+//! endpoint's shared-mode format and check that its capture resumes at the
+//! new format.
+//!
+//! For the idle check, close every other playback application and run `watch 30`.
+//! Check whether the system counter advances with only the silent keepalive
+//! running, and whether the watch reports any rebuilds. Use `tone-check` before
+//! `smoke`, and compare the tone-window RMS with the quiet-window RMS.
 
 #[cfg(not(target_os = "windows"))]
 fn main() {

@@ -30,6 +30,8 @@
 //! * Formats are the engine's shared-mode mix format, reported verbatim after
 //!   `start()`. The hint is not honoured; the pipeline above resamples and
 //!   downmixes, as it does for macOS taps.
+//! * Packet timestamps use the shared host clock, but independent device clocks
+//!   can still drift apart in long recordings because the archive converter uses nominal rates.
 
 mod capture;
 mod com;
@@ -135,7 +137,7 @@ impl AudioPlatform for WindowsPlatform {
             // keepalive alone keeps it running has never been seen. Observed:
             // with another session open, loopback delivered a packet every
             // 10 ms with the keepalive running, through both tone and silence.
-            // Not observed: the same with no other session (HUMAN_CHECKS).
+            // Not observed: the same with no other session.
             //
             // So this says `false`, the value that is safe if the claim were
             // wrong. Read with WatchdogConfig::for_caps: `true` makes 5 s

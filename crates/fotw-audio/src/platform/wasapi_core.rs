@@ -1023,13 +1023,12 @@ pub(crate) fn classify_run_error(hr: i32) -> RunFault {
 /// endpoint that was being opened, for `DeviceNotFound`.
 pub(crate) fn open_error(hr: i32, what: &str, tap: &TapId, device: Option<&DeviceId>) -> TapError {
     match hr {
-        // Windows privacy settings ("Microphone access" / "Let desktop apps
-        // access your microphone") are not queryable through WASAPI; a block
-        // shows up only as this failure when the stream is activated or
-        // initialised. Observed in the field, not documented on the
-        // IAudioClient pages (see REPORT.md).
-        E_ACCESSDENIED => TapError::PermissionDenied(format!(
+        E_ACCESSDENIED if tap.is_mic() => TapError::PermissionDenied(format!(
             "{what}: access denied (0x{:08X}); check Settings > Privacy & security > Microphone",
+            hr as u32
+        )),
+        E_ACCESSDENIED => TapError::PermissionDenied(format!(
+            "{what}: access to the default output endpoint was denied (0x{:08X})",
             hr as u32
         )),
         E_NOTFOUND => TapError::DeviceNotFound(
@@ -2332,7 +2331,17 @@ mod tests {
     fn open_failures_map_onto_typed_seam_errors() {
         let tap = TapId::mic("x");
         let dev = DeviceId::new("default");
-        assert!(open_error(E_ACCESSDENIED, "mic", &tap, None).is_permission());
+        let mic_denied = open_error(E_ACCESSDENIED, "mic", &tap, None);
+        assert!(mic_denied.is_permission());
+        assert!(mic_denied.to_string().contains("Microphone"));
+        let system = TapId::system_default();
+        for operation in ["system audio", "system audio keepalive"] {
+            let denied = open_error(E_ACCESSDENIED, operation, &system, None);
+            assert!(denied.is_permission());
+            let message = denied.to_string();
+            assert!(message.contains("default output endpoint"), "{message}");
+            assert!(!message.contains("Microphone"), "{message}");
+        }
         assert!(matches!(
             open_error(E_NOTFOUND, "mic", &tap, Some(&dev)),
             TapError::DeviceNotFound(d) if d == dev
