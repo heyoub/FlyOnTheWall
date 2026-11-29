@@ -70,6 +70,8 @@ impl PermissionState {
 pub struct PlatformCaps {
     /// Can capture the whole system output mix.
     pub system_mix: bool,
+    /// The system tap follows the default route by reopening a fixed endpoint.
+    pub endpoint_bound_system_mix: bool,
     /// Can scope capture to specific applications.
     pub app_scoped: bool,
     /// Can capture everything *except* named applications (how we exclude our

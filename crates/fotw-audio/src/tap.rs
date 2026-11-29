@@ -61,6 +61,13 @@ pub trait AudioTap: Send {
     /// Begin delivering frames to `sink`, returning the authoritative format.
     fn start(&mut self, sink: Box<dyn FrameSink>) -> Result<StreamFormat, TapError>;
 
+    /// Whether an unconfirmed worker retains its sink through native teardown.
+    ///
+    /// A caller can put a teardown guard in the sink when this is true.
+    fn owns_sink_through_cleanup(&self) -> bool {
+        false
+    }
+
     /// Stop delivering frames. Idempotent.
     fn stop(&mut self) -> Result<(), TapError>;
 

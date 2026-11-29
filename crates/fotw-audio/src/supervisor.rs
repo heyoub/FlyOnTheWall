@@ -473,8 +473,10 @@ pub struct SupervisorConfig {
     /// opens, device changes, and explicit manual retries. Defaults to fifteen
     /// seconds. The first recovery attempt can begin immediately; subsequent
     /// attempts retain this floor even after sustained health resets the budget.
-    /// Device changes within this window also avoid unnecessary teardown.
+    /// Fixed-endpoint route changes wait out this interval before reopening.
     pub min_rebuild_interval: Duration,
+    /// Whether this system mix must reopen to follow the default endpoint.
+    pub endpoint_bound_system_mix: bool,
     /// Whether a device change forces a full rebuild.
     ///
     /// **This is a genuine open question and the default is a deliberate
@@ -512,6 +514,7 @@ impl Default for SupervisorConfig {
                 DeviceChangeKind::DidWake,
             ]),
             min_rebuild_interval: Duration::from_secs(15),
+            endpoint_bound_system_mix: false,
             rebuild_on_device_change: true,
         }
     }
@@ -523,6 +526,7 @@ impl SupervisorConfig {
     pub fn system_mix(caps: &crate::PlatformCaps) -> Self {
         Self {
             watchdog: WatchdogConfig::for_caps(caps),
+            endpoint_bound_system_mix: caps.endpoint_bound_system_mix,
             ..Self::default()
         }
     }
@@ -782,6 +786,12 @@ impl CaptureSupervisor {
             }
         }
         result
+    }
+
+    /// Whether replacement gaps close on the first packet's host stamp.
+    #[must_use]
+    pub const fn uses_endpoint_timeline(&self) -> bool {
+        self.config.endpoint_bound_system_mix
     }
 
     /// The mailbox a platform listener raises into.
@@ -1210,7 +1220,17 @@ impl CaptureSupervisor {
             return self.begin_recovery(now, silent_gap, unwritten_start_ns, reason);
         }
 
-        if self.debounce.poll(now) {
+        let too_soon = self.last_rebuild_ns.is_some_and(|last| {
+            now.saturating_sub(last) < self.config.min_rebuild_interval.as_nanos() as u64
+        });
+        let defer_route = too_soon
+            && self.config.endpoint_bound_system_mix
+            && self.config.rebuild_on_device_change
+            && (!quarantined || stable)
+            && self
+                .pending_changes
+                .contains(DeviceChangeKind::DefaultOutput);
+        if !defer_route && self.debounce.poll(now) {
             let changes = std::mem::replace(&mut self.pending_changes, DeviceChanges::empty());
             if quarantined && !stable {
                 self.events.push(HealthEvent::DeviceChanged {
@@ -1220,9 +1240,6 @@ impl CaptureSupervisor {
                 });
                 return PollOutcome::Abandoned;
             }
-            let too_soon = self.last_rebuild_ns.is_some_and(|last| {
-                now.saturating_sub(last) < self.config.min_rebuild_interval.as_nanos() as u64
-            });
             if too_soon {
                 // A rebuild can provoke the notification that would trigger
                 // the next one. Refusing here is what makes that terminate,

@@ -295,6 +295,7 @@ impl AudioPlatform for FilePlatform {
     fn caps(&self) -> PlatformCaps {
         PlatformCaps {
             system_mix: true,
+            endpoint_bound_system_mix: false,
             app_scoped: false,
             exclude_scope: false,
             // A fixture always has samples to deliver, including silent ones.

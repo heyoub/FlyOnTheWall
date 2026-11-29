@@ -61,11 +61,18 @@ pub struct CaptureObservation {
 #[derive(Debug, Default)]
 struct ClockMailbox {
     version: AtomicU64,
+    first_host_ns: AtomicU64,
     fields: [AtomicU64; 8],
 }
 
 impl ClockMailbox {
     fn publish(&self, observation: CaptureObservation) {
+        // Keep the first admitted stamp for a recovery handoff even if the
+        // latest observation has already advanced. Zero encodes absence.
+        if observation.sample_count != 0 && self.first_host_ns.load(Ordering::Relaxed) == 0 {
+            self.first_host_ns
+                .store(observation.host_ns.saturating_add(1), Ordering::Release);
+        }
         let end = observation.sequence.wrapping_mul(2);
         self.version.store(end.wrapping_sub(1), Ordering::SeqCst);
         for (field, value) in self.fields.iter().zip([
@@ -296,6 +303,21 @@ impl RingConsumer {
     pub fn capture_observation(&self) -> Option<CaptureObservation> {
         self.clock.read()
     }
+    /// Host stamp of the first nonempty callback admitted to this generation.
+    #[must_use]
+    pub fn first_capture_host_ns(&self) -> Option<u64> {
+        self.clock
+            .first_host_ns
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+    }
+
+    /// Whether the drain still contains a queued span of unwritten silence.
+    #[must_use]
+    pub fn has_silence_gap(&self) -> bool {
+        self.silence.peek().is_ok()
+    }
+
     /// Drain up to `out.len()` samples, returning how many were written.
     pub fn pop_into(&mut self, out: &mut [f32]) -> usize {
         let count = self.slots().min(out.len());

@@ -124,6 +124,7 @@ impl AudioPlatform for WindowsPlatform {
     fn caps(&self) -> PlatformCaps {
         PlatformCaps {
             system_mix: true,
+            endpoint_bound_system_mix: true,
             // Process loopback is not implemented (module docs): advertising
             // either would make the UI offer a control that cannot be honoured.
             app_scoped: false,

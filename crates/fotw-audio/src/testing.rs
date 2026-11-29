@@ -449,6 +449,7 @@ impl MockPlatform {
         Self {
             caps: PlatformCaps {
                 system_mix: true,
+                endpoint_bound_system_mix: true,
                 app_scoped: false,
                 exclude_scope: false,
                 emits_silence_when_idle: false,
@@ -479,6 +480,7 @@ impl MockPlatform {
         Self {
             caps: PlatformCaps {
                 system_mix: true,
+                endpoint_bound_system_mix: false,
                 app_scoped: true,
                 exclude_scope: true,
                 emits_silence_when_idle: true,

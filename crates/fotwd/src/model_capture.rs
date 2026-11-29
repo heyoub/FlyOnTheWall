@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 pub(crate) fn lease_tap(tap: Box<dyn AudioTap>, lease: Arc<WorkLease>) -> Box<dyn AudioTap> {
     Box::new(LeasedTap {
+        worker_owns_sink: tap.owns_sink_through_cleanup(),
         tap: Some(tap),
         lease,
         started: false,
@@ -14,6 +15,7 @@ pub(crate) fn lease_tap(tap: Box<dyn AudioTap>, lease: Arc<WorkLease>) -> Box<dy
 }
 struct LeasedTap {
     tap: Option<Box<dyn AudioTap>>,
+    worker_owns_sink: bool,
     lease: Arc<WorkLease>,
     started: bool,
     stop_attempted: bool,
@@ -39,7 +41,18 @@ impl AudioTap for LeasedTap {
     fn format_is_authoritative(&self) -> bool {
         self.tap.as_ref().unwrap().format_is_authoritative()
     }
+    fn owns_sink_through_cleanup(&self) -> bool {
+        self.worker_owns_sink
+    }
     fn start(&mut self, sink: Box<dyn FrameSink>) -> Result<StreamFormat, TapError> {
+        let sink = if self.worker_owns_sink {
+            Box::new(LeasedSink {
+                sink,
+                _lease: self.lease.clone(),
+            })
+        } else {
+            sink
+        };
         self.started = true;
         self.stopped = false;
         self.stop_attempted = false;
@@ -84,13 +97,30 @@ impl Drop for LeasedTap {
         // including unwinding. A panic cannot serve as positive Stop evidence.
         let mut capture = UnconfirmedCapture {
             lease: self.lease.clone(),
-            possible: self.started && !self.stopped,
+            possible: self.started && !self.stopped && !self.worker_owns_sink,
         };
         if self.started && !self.stop_attempted {
             let _ = self.stop();
         }
-        capture.possible = self.started && !self.stopped;
+        capture.possible &= !self.stopped;
         drop(self.tap.take());
+    }
+}
+
+// The native worker owns this guard through stream and apartment destruction.
+struct LeasedSink {
+    sink: Box<dyn FrameSink>,
+    _lease: Arc<WorkLease>,
+}
+impl FrameSink for LeasedSink {
+    fn on_frames(&mut self, pcm: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
+        self.sink.on_frames(pcm, ts, flags);
+    }
+    fn on_silence_gap(&mut self, samples: u64) -> bool {
+        self.sink.on_silence_gap(samples)
+    }
+    fn on_error(&mut self, error: TapError) {
+        self.sink.on_error(error);
     }
 }
 
@@ -346,6 +376,78 @@ mod tests {
             Ok(file)
         }
     }
+    #[test]
+    fn review3_timed_out_start_releases_lease_after_worker_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct WorkerTap {
+            inner: Tap,
+            gate: Option<mpsc::Receiver<()>>,
+            worker: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+        }
+        impl AudioTap for WorkerTap {
+            fn id(&self) -> &TapId {
+                self.inner.id()
+            }
+            fn format(&self) -> StreamFormat {
+                self.inner.format()
+            }
+            fn format_is_authoritative(&self) -> bool {
+                false
+            }
+            fn owns_sink_through_cleanup(&self) -> bool {
+                true
+            }
+            fn start(&mut self, sink: Box<dyn FrameSink>) -> Result<StreamFormat, TapError> {
+                let gate = self
+                    .gate
+                    .take()
+                    .ok_or_else(|| TapError::platform("missing worker gate"))?;
+                let worker = std::thread::spawn(move || {
+                    let _ = gate.recv();
+                    drop(sink);
+                });
+                *self
+                    .worker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
+                Err(TapError::platform("injected startup timeout"))
+            }
+            fn stop(&mut self) -> Result<(), TapError> {
+                self.inner.stop()
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let lease = Arc::new(WorkLease::capture(&root.path().join("sessions"))?);
+        let (release, gate) = mpsc::channel();
+        let worker = Arc::new(std::sync::Mutex::new(None));
+        let mut tap = lease_tap(
+            Box::new(WorkerTap {
+                inner: Tap {
+                    id: TapId::system_default(),
+                    unknown: true,
+                    drop_gate: None,
+                },
+                gate: Some(gate),
+                worker: worker.clone(),
+            }),
+            lease,
+        );
+        assert!(tap.start(Box::new(Sink)).is_err());
+        drop(tap);
+        let blocked = OpenOptionsForTest::exclusive(root.path()).is_err();
+        release.send(())?;
+        worker
+            .lock()
+            .map_err(|_| "fixture lock poisoned")?
+            .take()
+            .ok_or("missing worker")?
+            .join()
+            .map_err(|_| "fixture worker panicked")?;
+        assert!(blocked);
+        assert!(OpenOptionsForTest::exclusive(root.path()).is_ok());
+        Ok(())
+    }
+
     #[test]
     fn unconfirmed_stop_cannot_admit_model_setup_after_the_tap_is_dropped() {
         let root = tempfile::tempdir().unwrap();

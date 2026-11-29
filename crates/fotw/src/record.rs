@@ -151,6 +151,9 @@ struct Leg {
     retired_drops: u64,
     startup_padded_until: Option<u64>,
     boundary_samples: u64,
+    recovery: Option<(StreamFormat, Vec<CaptureGap>)>,
+    awaiting_packet: Option<CaptureGap>,
+    recovery_padding: u64,
     label: &'static str,
     supervisor: CaptureSupervisor,
     counters: Arc<ActivityCounters>,
@@ -296,6 +299,9 @@ pub fn record(root: PathBuf, seconds: u64, system_scope: SystemScope) -> Result<
             retired_drops: 0,
             startup_padded_until: None,
             boundary_samples: 0,
+            recovery: None,
+            awaiting_packet: None,
+            recovery_padding: 0,
             label: "system",
             supervisor: system,
             counters: Arc::clone(&sys_counters),
@@ -311,6 +317,9 @@ pub fn record(root: PathBuf, seconds: u64, system_scope: SystemScope) -> Result<
             retired_drops: 0,
             startup_padded_until: mic_format.is_none().then_some(session_epoch_ns),
             boundary_samples: 0,
+            recovery: None,
+            awaiting_packet: None,
+            recovery_padding: 0,
             label: "mic",
             supervisor: mic,
             counters: Arc::clone(&mic_counters),
@@ -445,6 +454,17 @@ fn pump_recording(
 
         let mut moved = false;
         for (i, (channel, leg)) in legs.iter_mut().enumerate() {
+            moved |= advance_recovery(
+                &mut wal,
+                *channel,
+                leg,
+                session_epoch_ns,
+                stopping,
+                &mut scratch,
+            )?;
+            if leg.awaiting_packet.is_some() || leg.recovery_padding > 0 {
+                continue;
+            }
             let n = leg.consumer.pop_into(&mut scratch);
             if n > 0 {
                 let pcm = leg.converter.process(&mut scratch[..n]);
@@ -526,6 +546,9 @@ fn supervise(
     epoch_ns: u64,
     scratch: &mut [f32],
 ) -> Result<(), String> {
+    if leg.recovery.is_some() || leg.recovery_padding > 0 {
+        return Ok(());
+    }
     let activity: TapActivity = leg.counters.snapshot();
     // The mic leg gets no corroboration at all. "Is anything rendering
     // output?" is evidence about the *system* mixdown and says nothing about
@@ -541,57 +564,11 @@ fn supervise(
         if event.is_user_visible() {
             println!("  ! [{}] {}", leg.label, event.user_message());
         }
-        let HealthEvent::Recovered { gaps, format, .. } = event else {
-            continue;
-        };
-
-        // A separate ring holds the replacement, including callbacks fired
-        // inside start(). Drain only the retired generation before the gap.
-        let mut remaining = leg.consumer.slots();
-        while remaining > 0 {
-            let limit = remaining.min(scratch.len());
-            let n = leg.consumer.pop_into(&mut scratch[..limit]);
-            if n == 0 {
-                break;
-            }
-            remaining -= n;
-            let pcm = leg.converter.process(&mut scratch[..n]);
-            channel.write(wal, &pcm).map_err(|e| e.to_string())?;
-            leg.boundary_samples += pcm.len() as u64;
-        }
-        let tail = leg.converter.finish();
-        channel.write(wal, &tail).map_err(|e| e.to_string())?;
-        leg.boundary_samples += tail.len() as u64;
-        for warning in leg.converter.warnings() {
-            println!("  ! [{}] {warning}", leg.label);
-        }
-        leg.retired_drops += leg.consumer.dropped_frames();
-        leg.consumer = leg.slot.replacement()?;
-        leg.converter = archive_converter(format, leg.wal_format)?;
-
-        for mut gap in gaps {
-            if gap.reason == fotw_audio::supervisor::GapReason::InitiallyUnavailable {
-                gap.start_ns = gap
-                    .start_ns
-                    .max(leg.startup_padded_until.take().unwrap_or(epoch_ns));
-            }
-            let gap = CaptureGap {
-                start_ns: gap.start_ns.max(epoch_ns),
-                ..gap
-            };
-            leg.boundary_samples += gap.frames_to_pad(leg.wal_format.sample_rate_hz)
-                * u64::from(leg.wal_format.channels);
-            apply_gap(
-                wal,
-                channel,
-                leg.label,
-                &gap,
-                leg.wal_format,
-                epoch_ns,
-                scratch,
-            )?;
+        if let HealthEvent::Recovered { gaps, format, .. } = event {
+            leg.recovery = Some((format, gaps));
         }
     }
+    advance_recovery(wal, channel, leg, epoch_ns, false, scratch)?;
     if let (Some(until), Some(mut gap)) = (
         leg.startup_padded_until,
         leg.supervisor.pending_startup_gap(),
@@ -616,6 +593,119 @@ fn supervise(
     Ok(())
 }
 
+// Recovery keeps the retired consumer in place while the normal pump
+// drains a long silence marker in turns with the other leg.
+fn advance_recovery(
+    wal: &mut SessionWal,
+    channel: Channel,
+    leg: &mut Leg,
+    epoch_ns: u64,
+    stopping: bool,
+    scratch: &mut [f32],
+) -> Result<bool, String> {
+    if let Some(mut gap) = leg.awaiting_packet {
+        let first_host_ns = leg.consumer.first_capture_host_ns();
+        // If Stop wins before the first packet, keep the known portion of the
+        // gap reported by the supervisor.
+        if first_host_ns.is_some() || stopping {
+            gap.start_ns = gap.start_ns.max(epoch_ns);
+            gap.end_ns = first_host_ns.unwrap_or(gap.end_ns);
+            mark_gap(wal, leg.label, &gap, epoch_ns)?;
+            leg.awaiting_packet = None;
+            leg.recovery_padding = gap
+                .frames_to_pad(leg.wal_format.sample_rate_hz)
+                .saturating_mul(u64::from(leg.wal_format.channels));
+        }
+    }
+    if leg.recovery_padding > 0 {
+        let n = usize::try_from(leg.recovery_padding)
+            .unwrap_or(usize::MAX)
+            .min(PAD_CHUNK_SAMPLES)
+            .min(scratch.len());
+        scratch[..n].fill(0.0);
+        channel
+            .write(wal, &scratch[..n])
+            .map_err(|e| e.to_string())?;
+        leg.recovery_padding -= n as u64;
+        leg.boundary_samples += n as u64;
+        return Ok(true);
+    }
+    let Some((format, gaps)) = leg.recovery.take() else {
+        return Ok(false);
+    };
+    if leg.consumer.has_silence_gap() && leg.consumer.slots() > scratch.len() {
+        leg.recovery = Some((format, gaps));
+        return Ok(false);
+    }
+
+    // A separate ring holds the replacement, including callbacks fired
+    // inside start(). Drain only the retired generation before the gap.
+    let mut remaining = leg.consumer.slots();
+    while remaining > 0 {
+        let limit = remaining.min(scratch.len());
+        let n = leg.consumer.pop_into(&mut scratch[..limit]);
+        if n == 0 {
+            break;
+        }
+        remaining -= n;
+        let pcm = leg.converter.process(&mut scratch[..n]);
+        channel.write(wal, &pcm).map_err(|e| e.to_string())?;
+        leg.boundary_samples += pcm.len() as u64;
+    }
+    let tail = leg.converter.finish();
+    channel.write(wal, &tail).map_err(|e| e.to_string())?;
+    leg.boundary_samples += tail.len() as u64;
+    for warning in leg.converter.warnings() {
+        println!("  ! [{}] {warning}", leg.label);
+    }
+    leg.retired_drops += leg.consumer.dropped_frames();
+    leg.consumer = leg.slot.replacement()?;
+    leg.converter = archive_converter(format, leg.wal_format)?;
+
+    for mut gap in gaps {
+        if gap.kind == GapKind::Unwritten && leg.supervisor.uses_endpoint_timeline() {
+            leg.awaiting_packet.get_or_insert(gap);
+            continue;
+        }
+        if gap.reason == fotw_audio::supervisor::GapReason::InitiallyUnavailable {
+            gap.start_ns = gap
+                .start_ns
+                .max(leg.startup_padded_until.take().unwrap_or(epoch_ns));
+        }
+        let gap = CaptureGap {
+            start_ns: gap.start_ns.max(epoch_ns),
+            ..gap
+        };
+        leg.boundary_samples +=
+            gap.frames_to_pad(leg.wal_format.sample_rate_hz) * u64::from(leg.wal_format.channels);
+        apply_gap(
+            wal,
+            channel,
+            leg.label,
+            &gap,
+            leg.wal_format,
+            epoch_ns,
+            scratch,
+        )?;
+    }
+    Ok(true)
+}
+
+fn mark_gap(
+    wal: &mut SessionWal,
+    label: &str,
+    gap: &CaptureGap,
+    epoch_ns: u64,
+) -> Result<(), String> {
+    if gap.duration_ns() > 0 {
+        let start_ms = gap.start_ns.saturating_sub(epoch_ns) / 1_000_000;
+        let end_ms = gap.end_ns.saturating_sub(epoch_ns) / 1_000_000;
+        wal.mark_gap(start_ms, end_ms, format!("{label}: {}", gap.reason))
+            .map_err(|e| format!("could not record the gap: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Record a gap in the manifest and, if nothing was captured for it, put the
 /// missing time back into the stream as silence.
 fn apply_gap(
@@ -634,10 +724,7 @@ fn apply_gap(
     if gap.duration_ns() == 0 {
         return Ok(());
     }
-    let start_ms = gap.start_ns.saturating_sub(epoch_ns) / 1_000_000;
-    let end_ms = gap.end_ns.saturating_sub(epoch_ns) / 1_000_000;
-    wal.mark_gap(start_ms, end_ms, format!("{label}: {}", gap.reason))
-        .map_err(|e| format!("could not record the gap: {e}"))?;
+    mark_gap(wal, label, &gap, epoch_ns)?;
 
     // A Silent gap's samples are already in the file. Padding it too would
     // push everything after the stall later by the length of the stall — the
@@ -760,6 +847,9 @@ mod tests {
             retired_drops: 0,
             startup_padded_until: None,
             boundary_samples: 0,
+            recovery: None,
+            awaiting_packet: None,
+            recovery_padding: 0,
             label,
             supervisor,
             counters,
@@ -890,6 +980,151 @@ mod tests {
         assert!(bytes[..13 * 16_000 * 2].iter().all(|v| *v == 0));
         drop(wal);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review3_cli_recovery_gap_ends_at_the_delayed_first_packet()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct DelayedTap(FakeTap, std::sync::mpsc::Sender<Box<dyn FrameSink>>);
+        impl AudioTap for DelayedTap {
+            fn id(&self) -> &TapId {
+                self.0.id()
+            }
+            fn format(&self) -> StreamFormat {
+                self.0.format()
+            }
+            fn format_is_authoritative(&self) -> bool {
+                self.0.format_is_authoritative()
+            }
+            fn start(&mut self, sink: Box<dyn FrameSink>) -> Result<StreamFormat, TapError> {
+                self.1
+                    .send(sink)
+                    .map_err(|_| TapError::platform("lost fixture sink"))?;
+                Ok(self.format())
+            }
+            fn stop(&mut self) -> Result<(), TapError> {
+                Ok(())
+            }
+        }
+        let root = scratch_dir("review3");
+        let clock = ManualClock::new();
+        let archive = stereo48();
+        let mut leg = fake_leg("system", TapId::system_default(), archive, &clock);
+        leg.supervisor.stop()?;
+        let (producer, consumer) = AudioRing::with_capacity_frames(48_000);
+        leg.consumer = consumer;
+        leg.slot = ProducerSlot::holding(producer);
+        let slot = leg.slot.clone();
+        let counters = leg.counters.clone();
+        let plat = MockPlatform::windows_loopback();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let open_clock = clock.clone();
+        let mut first = true;
+        leg.supervisor = CaptureSupervisor::new(
+            SupervisorConfig::system_mix(&plat.caps()),
+            clock.clone(),
+            move || {
+                if !std::mem::take(&mut first) {
+                    open_clock.advance(Duration::from_secs(2));
+                }
+                Ok(Box::new(DelayedTap(
+                    FakeTap::new(
+                        TapId::system_default(),
+                        StreamFormat::new(48_000, 2, fotw_audio::SampleFormat::F32),
+                    ),
+                    tx.clone(),
+                )))
+            },
+            move || slot.sink(counters.clone(), 2),
+        );
+        leg.supervisor.start()?;
+        let mut original = rx.recv()?;
+        let mut wal = SessionWal::create_with_formats(&root, archive, None)?;
+        let dir = wal.dir().to_owned();
+        let mut scratch = vec![0.0; 48_000];
+
+        // Four hundred ms of original audio end exactly where the switch is processed.
+        original.on_frames(
+            &vec![0.25; 38_400],
+            CaptureTimestamp::new(0, 0),
+            FrameFlags::empty(),
+        );
+        leg.supervisor
+            .signal()
+            .raise(fotw_audio::DeviceChangeKind::DefaultOutput);
+        clock.advance(Duration::from_millis(100));
+        supervise(&mut wal, Channel::System, &mut leg, &plat, 0, &mut scratch)?;
+        clock.advance(Duration::from_millis(300));
+        supervise(&mut wal, Channel::System, &mut leg, &plat, 0, &mut scratch)?;
+        let mut replacement = rx.recv()?;
+        assert_eq!(clock.now_ns(), 2_400_000_000);
+
+        // Startup has returned. A packet is captured another second later and polled late.
+        clock.advance(Duration::from_secs(2));
+        replacement.on_frames(
+            &[0.75; 960],
+            CaptureTimestamp::new(0, 3_400_000_000),
+            FrameFlags::empty(),
+        );
+        drop(original);
+        drop(replacement);
+        supervise(&mut wal, Channel::System, &mut leg, &plat, 0, &mut scratch)?;
+        pump_recording(
+            wal,
+            vec![(Channel::System, leg)],
+            &plat,
+            0,
+            &AtomicBool::new(true),
+        )?;
+
+        let state = SessionState::read(&dir)?;
+        let gap = state.manifest.gaps.first().ok_or("missing recovered gap")?;
+        assert_eq!((gap.start_ms, gap.end_ms), (400, 3_400));
+        let pcm = std::fs::read(dir.join("system.pcm"))?;
+        let first_recovered = 3_400 * 48 * 2 * 2;
+        assert_eq!(pcm.len(), first_recovered + 960 * 2);
+        assert!(
+            pcm.get(38_400 * 2..first_recovered)
+                .is_some_and(|silence| silence.iter().all(|b| *b == 0))
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn review3_cli_recovery_yields_while_retired_silence_is_queued()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = scratch_dir("review3");
+        let clock = ManualClock::new();
+        let archive = stereo48();
+        let mut leg = fake_leg("system", TapId::system_default(), archive, &clock);
+        let (mut producer, consumer) = AudioRing::with_capacity_frames(16);
+        producer.push_silence_gap(10 * 48_000 * 2);
+        leg.consumer = consumer;
+        let mut wal = SessionWal::create_with_formats(&root, archive, None)?;
+        let dir = wal.dir().to_owned();
+        let mut scratch = vec![0.0; 48_000];
+        let plat = MockPlatform::macos_taps();
+        supervise(&mut wal, Channel::System, &mut leg, &plat, 0, &mut scratch)?;
+        clock.advance(Duration::from_secs(6));
+        supervise(&mut wal, Channel::System, &mut leg, &plat, 0, &mut scratch)?;
+        assert!(
+            leg.consumer.slots() > 0,
+            "retired silence monopolized the pump"
+        );
+        let _ = pump_recording(
+            wal,
+            vec![(Channel::System, leg)],
+            &plat,
+            0,
+            &AtomicBool::new(true),
+        )?;
+        assert_eq!(
+            std::fs::metadata(dir.join("system.pcm"))?.len(),
+            (10 + 6) * 48_000 * 2 * 2
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

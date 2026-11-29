@@ -23,6 +23,23 @@
 //! endpoint's shared-mode format and check that its capture resumes at the
 //! new format.
 //!
+//! After a default-output rebuild, switch back within 15 seconds. Confirm
+//! capture follows the final route after the cooldown without a second
+//! notification and that the mic keeps recording. Repeat with several rapid
+//! switches, and check that they result in one deferred rebuild.
+//!
+//! With the mic and system mix recording synthetic signals, change outputs
+//! and leave the replacement idle before playing its first signal. Inspect
+//! both archive tracks. The system gap ends at the replacement's first packet,
+//! and the recovered system signal stays aligned with the mic timeline. Repeat
+//! with a pause near ten seconds and an over-limit pause. Check for ring drops,
+//! duplicate padding and a reported discontinuity on the over-limit path.
+//!
+//! For driver fault injection, hold startup or teardown past the control-side
+//! deadline. Check that model setup stays blocked while the worker owns
+//! capture, then succeeds after teardown. On a fatal wait failure, check that
+//! supervision reports the failure before the injected Stop hang is released.
+//!
 //! For the idle check, close every other playback application and run `watch 30`.
 //! Check whether the system counter advances with only the silent keepalive
 //! running, and whether the watch reports any rebuilds. Use `tone-check` before

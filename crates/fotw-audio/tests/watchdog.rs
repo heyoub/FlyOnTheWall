@@ -1039,6 +1039,50 @@ fn recovery_is_abandoned_after_the_attempt_ceiling_and_says_so_once() {
     assert!(events.iter().any(HealthEvent::is_user_visible));
 }
 
+#[test]
+fn review3_second_output_switch_waits_out_the_cooldown() -> Result<(), fotw_audio::TapError> {
+    let h = Harness::new();
+    let cfg = SupervisorConfig::system_mix(&fotw_audio::AudioPlatform::caps(
+        &fotw_audio::testing::MockPlatform::windows_loopback(),
+    ));
+    let mut sup = h.supervisor(cfg.clone());
+    sup.start()?;
+    let signal = sup.signal();
+    let activity = TapActivity::default();
+
+    signal.raise(DeviceChangeKind::DefaultOutput);
+    sup.poll(activity, &OutputActivity::Unknown);
+    h.advance(cfg.device_change_debounce);
+    assert_eq!(
+        sup.poll(activity, &OutputActivity::Unknown),
+        PollOutcome::Rebuilt
+    );
+
+    for _ in 0..2 {
+        h.advance(Duration::from_secs(1));
+        signal.raise(DeviceChangeKind::DefaultOutput);
+        sup.poll(activity, &OutputActivity::Unknown);
+        h.advance(cfg.device_change_debounce);
+        assert_ne!(
+            sup.poll(activity, &OutputActivity::Unknown),
+            PollOutcome::Rebuilt
+        );
+    }
+    assert_eq!(sup.rebuilds(), 1);
+    h.advance(cfg.min_rebuild_interval - 2 * (Duration::from_secs(1) + cfg.device_change_debounce));
+    assert_eq!(
+        sup.poll(activity, &OutputActivity::Unknown),
+        PollOutcome::Rebuilt
+    );
+    h.advance(cfg.min_rebuild_interval);
+    assert_ne!(
+        sup.poll(activity, &OutputActivity::Unknown),
+        PollOutcome::Rebuilt
+    );
+    assert_eq!(sup.rebuilds(), 2);
+    Ok(())
+}
+
 /// Issue #26: AirPods connecting fires several notifications in a burst. They
 /// must produce exactly one rebuild, 300 ms after the burst goes quiet.
 #[test]

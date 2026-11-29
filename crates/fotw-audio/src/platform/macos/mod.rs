@@ -99,6 +99,7 @@ impl AudioPlatform for MacOsPlatform {
     fn caps(&self) -> PlatformCaps {
         PlatformCaps {
             system_mix: true,
+            endpoint_bound_system_mix: false,
             // Per-app scoping needs CATapDescription.bundleIDs (macOS 26+) or
             // PID translation. Not wired up yet, and advertising a capability
             // we do not have would make the UI offer a control that silently

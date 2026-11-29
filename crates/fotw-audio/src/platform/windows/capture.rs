@@ -21,7 +21,7 @@
 //! On the capture thread, inside the loop, there is no allocation, no lock,
 //! no logging and no file I/O: scratch buffers are sized at open time, the
 //! counters are relaxed atomics, and errors leave the loop as plain `HRESULT`
-//! integers that become [`TapError`]s only after the stream has stopped.
+//! integers that become [`TapError`]s after the capture loop has exited.
 //!
 //! # Why the system tap plays silence (the keepalive)
 //!
@@ -50,8 +50,8 @@
 //! Until it is, `PlatformCaps::emits_silence_when_idle` says `false`, the
 //! safe value (see `windows/mod.rs`).
 //!
-//! Missing frames are padded before the next packet. A device-position jump
-//! over ten seconds still ends the stream as an invalidation. For loopback,
+//! Missing frames are padded before the next packet. A gap
+//! over ten seconds ends the stream as an invalidation. For loopback,
 //! the packet clock also uses corroborated host timestamps to cover idle
 //! pauses during which the device position barely advances. Recorders queue
 //! the length of the gap so even a long pause fits in a bounded buffer.
@@ -299,6 +299,10 @@ impl crate::tap::AudioTap for WasapiTap {
         }
     }
 
+    fn owns_sink_through_cleanup(&self) -> bool {
+        true
+    }
+
     fn stop(&mut self) -> Result<(), TapError> {
         let Some(running) = self.running.take() else {
             return self.confirm_orphan();
@@ -376,52 +380,54 @@ impl Job {
         let mmcss = Mmcss::register();
         let _ = mmcss.registered();
 
-        // Sink callbacks run after packet release. Stop the stream before
-        // reporting a panic so supervision can recover.
+        // Sink callbacks run after packet release. Publish failures before
+        // native Stop, which may stall even after the capture loop has exited.
         let exit =
             wasapi_core::catch_panic(|| stream.run(&mut *self.sink, &self.stop, &self.counters))
                 .unwrap_or_else(Exit::Panicked);
-        stream.stop_native();
-
-        // Off the real-time path from here on: the stream is stopped, so
-        // building an error or publishing an event may allocate.
-        match exit {
-            Exit::Stopped => {}
-            Exit::Invalidated => {
-                let reason = stream.disconnect_reason();
-                if reason == DisconnectReason::FormatChanged {
-                    self.format_changed.store(true, Ordering::Release);
+        wasapi_core::finish_worker(
+            || stream.stop_native(),
+            || {
+                // The capture loop has exited. Publishing an error may allocate.
+                match exit {
+                    Exit::Stopped => {}
+                    Exit::Invalidated => {
+                        let reason = stream.disconnect_reason();
+                        if reason == DisconnectReason::FormatChanged {
+                            self.format_changed.store(true, Ordering::Release);
+                        }
+                        self.bus
+                            .emit(wasapi_core::invalidation_event(&self.id, reason));
+                        self.sink
+                            .on_error(wasapi_core::invalidation_error(&self.id, reason));
+                    }
+                    Exit::Outage => {
+                        // The stream's timeline is broken: report it the way an
+                        // unplug is reported, so the supervisor rebuilds and the leg
+                        // is re-anchored instead of running on shifted.
+                        self.bus
+                            .emit(crate::PlatformEvent::DeviceInvalidated(self.id.clone()));
+                        self.sink
+                            .on_error(TapError::DeviceInvalidated(self.id.clone()));
+                    }
+                    Exit::Panicked(message) => {
+                        wasapi_core::report_panic(&mut *self.sink, &self.id, &message);
+                    }
+                    Exit::WaitFailed(error) => {
+                        self.sink.on_error(TapError::CaptureWorkerStopped(format!(
+                            "audio capture wait on {} failed (system error {error}, 0x{error:08X})",
+                            self.id
+                        )));
+                    }
+                    Exit::Fatal(hr) => {
+                        self.sink.on_error(TapError::CaptureWorkerStopped(format!(
+                            "audio capture on {} failed (0x{:08X})",
+                            self.id, hr as u32
+                        )));
+                    }
                 }
-                self.bus
-                    .emit(wasapi_core::invalidation_event(&self.id, reason));
-                self.sink
-                    .on_error(wasapi_core::invalidation_error(&self.id, reason));
-            }
-            Exit::Outage => {
-                // The stream's timeline is broken: report it the way an
-                // unplug is reported, so the supervisor rebuilds and the leg
-                // is re-anchored instead of running on shifted.
-                self.bus
-                    .emit(crate::PlatformEvent::DeviceInvalidated(self.id.clone()));
-                self.sink
-                    .on_error(TapError::DeviceInvalidated(self.id.clone()));
-            }
-            Exit::Panicked(message) => {
-                wasapi_core::report_panic(&mut *self.sink, &self.id, &message);
-            }
-            Exit::WaitFailed(error) => {
-                self.sink.on_error(TapError::CaptureWorkerStopped(format!(
-                    "audio capture wait on {} failed (system error {error}, 0x{error:08X})",
-                    self.id
-                )));
-            }
-            Exit::Fatal(hr) => {
-                self.sink.on_error(TapError::CaptureWorkerStopped(format!(
-                    "audio capture on {} failed (0x{:08X})",
-                    self.id, hr as u32
-                )));
-            }
-        }
+            },
+        );
         drop(stream);
     }
 }
