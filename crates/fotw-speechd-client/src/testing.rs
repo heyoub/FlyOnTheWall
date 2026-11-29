@@ -46,7 +46,24 @@ pub fn fake_helper() -> PathBuf {
             "could not build fotw-speechd-fake: {}",
             output.status
         );
-        let Some(path) = output.stdout.split(|&byte| byte == b'\n').find_map(|line| {
+        let Some(path) = reported_fixture(&output.stdout, env!("FOTW_SPEECHD_BUILD_TARGET")) else {
+            panic!("build did not report a fotw-speechd-fake executable");
+        };
+        assert!(path.is_file(), "no fake helper at {}", path.display());
+        path
+    })
+    .clone()
+}
+
+/// The fixture executable in cargo's JSON build messages.
+///
+/// When cargo is configured to build several targets, it reports one fixture
+/// per target, and the test binary can only run the one built for its own
+/// target.
+fn reported_fixture(stdout: &[u8], target: &str) -> Option<PathBuf> {
+    let fixtures: Vec<PathBuf> = stdout
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| {
             let message = serde_json::from_slice::<Value>(line).ok()?;
             if message.get("reason")?.as_str()? == "compiler-artifact"
                 && message.pointer("/target/name")?.as_str()? == "fotw-speechd-fake"
@@ -55,13 +72,16 @@ pub fn fake_helper() -> PathBuf {
                 return message.get("executable")?.as_str().map(PathBuf::from);
             }
             None
-        }) else {
-            panic!("build did not report a fotw-speechd-fake executable");
-        };
-        assert!(path.is_file(), "no fake helper at {}", path.display());
-        path
-    })
-    .clone()
+        })
+        .collect();
+    if let [only] = fixtures.as_slice() {
+        return Some(only.clone());
+    }
+    // Cargo puts each explicitly requested target's output under a directory
+    // named for its target triple.
+    fixtures
+        .into_iter()
+        .find(|path| path.components().any(|part| part.as_os_str() == target))
 }
 
 /// The `FOTW_SPEECHD_FAKE_BIN` override, checked to be the file that will run.
@@ -89,7 +109,7 @@ fn prebuilt_fake(prebuilt: std::ffi::OsString, windows: bool) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::prebuilt_fake;
+    use super::{prebuilt_fake, reported_fixture};
     use std::path::{Path, PathBuf};
 
     /// A fresh directory per test, removed when the test ends.
@@ -148,5 +168,42 @@ mod tests {
     fn a_missing_prebuilt_fake_is_refused() {
         let scratch = Scratch::new("missing");
         prebuilt_fake(scratch.path().join("fotw-speechd-fake.exe").into(), true);
+    }
+
+    fn artifact(executable: &str) -> String {
+        serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": { "name": "fotw-speechd-fake", "kind": ["bin"] },
+            "executable": executable,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_fixture_built_for_this_target_is_chosen_when_cargo_builds_several() {
+        let stdout = [
+            artifact("/t/aarch64-pc-windows-msvc/debug/fotw-speechd-fake.exe"),
+            artifact("/t/x86_64-pc-windows-msvc/debug/fotw-speechd-fake.exe"),
+        ]
+        .join("\n");
+        assert_eq!(
+            reported_fixture(stdout.as_bytes(), "x86_64-pc-windows-msvc"),
+            Some(PathBuf::from(
+                "/t/x86_64-pc-windows-msvc/debug/fotw-speechd-fake.exe"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_single_reported_fixture_is_used_without_a_target_directory() {
+        let stdout = format!(
+            "{}\n{}",
+            serde_json::json!({ "reason": "build-finished", "success": true }),
+            artifact("/t/debug/fotw-speechd-fake")
+        );
+        assert_eq!(
+            reported_fixture(stdout.as_bytes(), "x86_64-unknown-linux-gnu"),
+            Some(PathBuf::from("/t/debug/fotw-speechd-fake"))
+        );
     }
 }
