@@ -877,10 +877,7 @@ impl CaptureSupervisor {
         if !matches!(self.state, State::Idle) {
             return Err(TapError::AlreadyRunning);
         }
-        let (tap, format) = match self.open_started() {
-            Ok(started) => started,
-            Err(error) => return Err(error),
-        };
+        let (tap, format) = self.open_started()?;
         let now = self.clock.now_ns();
         self.reconciles_endpoint |= tap.endpoint_id().is_some();
         self.tap = Some(tap);
