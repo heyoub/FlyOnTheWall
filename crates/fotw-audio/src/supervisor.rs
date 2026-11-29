@@ -87,7 +87,7 @@ use crate::error::{CleanupState, TapError};
 use crate::format::StreamFormat;
 use crate::frames::{CaptureTimestamp, FrameFlags, FrameSink};
 use crate::ids::TapId;
-use crate::tap::AudioTap;
+use crate::tap::{AudioPlatform, AudioTap, DeviceWatch};
 use crate::watchdog::{Fault, OutputProbe, TapActivity, Verdict, Watchdog, WatchdogConfig};
 
 /// Whether the writer has to insert anything for this gap.
@@ -508,6 +508,17 @@ impl Default for SupervisorConfig {
     }
 }
 
+impl SupervisorConfig {
+    /// Build the configuration for the default system mix.
+    #[must_use]
+    pub fn system_mix(caps: &crate::PlatformCaps) -> Self {
+        Self {
+            watchdog: WatchdogConfig::for_caps(caps),
+            ..Self::default()
+        }
+    }
+}
+
 /// Opens a fresh tap. Called once per rebuild.
 type OpenFn = Box<dyn FnMut() -> Result<Box<dyn AudioTap>, TapError> + Send>;
 
@@ -750,6 +761,15 @@ impl CaptureSupervisor {
     #[must_use]
     pub fn signal(&self) -> Arc<DeviceChangeSignal> {
         Arc::clone(&self.signal)
+    }
+
+    /// Register the watcher for this leg before starting capture and retain
+    /// the guard for the lifetime of the recording.
+    pub fn watch_devices(
+        &self,
+        platform: &dyn AudioPlatform,
+    ) -> Result<Box<dyn DeviceWatch>, TapError> {
+        platform.watch_devices_for(&self.config.id, self.signal())
     }
 
     /// Open and start the tap.
@@ -1391,6 +1411,45 @@ impl CaptureSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_system_mix_that_can_stop_delivering_does_not_rebuild() {
+        use crate::testing::{FakeTap, ManualClock, SinkHandle, TapLog};
+
+        let caps = crate::PlatformCaps {
+            emits_silence_when_idle: false,
+            ..crate::PlatformCaps::default()
+        };
+        let clock = ManualClock::new();
+        let log = TapLog::new();
+        let open_log = log.clone();
+        let sink = SinkHandle::new();
+        let mut supervisor = CaptureSupervisor::new(
+            SupervisorConfig::system_mix(&caps),
+            clock.clone(),
+            move || {
+                Ok(Box::new(
+                    FakeTap::new(
+                        TapId::system_default(),
+                        StreamFormat::new(48_000, 2, crate::SampleFormat::F32),
+                    )
+                    .with_log(open_log.clone()),
+                ))
+            },
+            move || sink.sink(),
+        );
+        assert!(supervisor.start().is_ok());
+        log.clear();
+        for _ in 0..3 {
+            clock.advance(Duration::from_secs(6));
+            let outcome = supervisor.poll(TapActivity::default(), &crate::OutputActivity::Idle);
+            assert!(
+                matches!(outcome, PollOutcome::NoAudio { .. }),
+                "{outcome:?}"
+            );
+        }
+        assert!(log.events().is_empty(), "{:?}", log.events());
+    }
 
     #[test]
     fn a_silent_gap_is_never_padded_and_an_unwritten_one_always_is() {

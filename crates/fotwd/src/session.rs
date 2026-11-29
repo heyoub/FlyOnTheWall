@@ -2375,6 +2375,7 @@ pub async fn run_supervised(
             move || slot.sink(Arc::clone(&activity), counters.clone(), 1),
         )
     };
+    let _mic_watch = mic_supervisor.watch_devices(&*plat).ok();
     let mic_format = mic_supervisor.start_recovering().ok();
     if mic_format.is_none() {
         mic_cons = mic_slot.0.discard_initial_attempt();
@@ -2384,7 +2385,6 @@ pub async fn run_supervised(
     } else {
         LegBuffers::default()
     };
-    let _mic_watch = plat.watch_devices(mic_supervisor.signal()).ok();
 
     // The system leg's supervisor owns the tap and reopens it on a stall. Its
     // sink draws the parked producer from the slot and reports to both counter
@@ -2398,23 +2398,20 @@ pub async fn run_supervised(
         let counters = sys_counters.clone();
         let system_scope = control.system_scope.clone();
         CaptureSupervisor::new(
-            SupervisorConfig {
-                id: TapId::system_default(),
-                ..SupervisorConfig::default()
-            },
+            SupervisorConfig::system_mix(&plat.caps()),
             Arc::clone(&clock),
             move || plat.open_system(system_scope.clone(), FormatRequest::any()),
             move || slot.sink(Arc::clone(&activity), counters.clone(), 2),
         )
     };
-    let sys_format = sys_supervisor
-        .start()
-        .map_err(|e| format!("could not start the system tap: {e}"))?;
     // CAP-06: the guard must outlive the recording — dropping it silently
     // unregisters the device-change listener the watchdog leans on to notice a
     // default-device switch. A backend with no watcher still runs the stall
     // watchdog, so a failure here is not fatal.
-    let _system_watch = plat.watch_devices(sys_supervisor.signal()).ok();
+    let _system_watch = sys_supervisor.watch_devices(&*plat).ok();
+    let sys_format = sys_supervisor
+        .start()
+        .map_err(|e| format!("could not start the system tap: {e}"))?;
 
     // This is an archive policy, not a claim about an unavailable device's
     // native format. Recovery installs conversion from its authoritative format.

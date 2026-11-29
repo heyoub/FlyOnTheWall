@@ -64,7 +64,7 @@ mod win {
     use fotw_audio::{
         ActivityCounters, AudioPlatform, AudioTap, CaptureSupervisor, CaptureTimestamp, DeviceId,
         FormatRequest, FrameFlags, FrameSink, OutputActivity, PlatformProbe, SupervisorConfig,
-        SystemScope, TapError,
+        SystemScope, TapError, TapId,
     };
 
     const BUCKETS: usize = 64;
@@ -308,9 +308,16 @@ mod win {
                     activity: Some(c2.clone()),
                 })
             };
-            let mut sup =
-                CaptureSupervisor::new(SupervisorConfig::default(), clock.clone(), open, make_sink);
-            let watch = plat.watch_devices(sup.signal());
+            let config = if is_mic {
+                SupervisorConfig {
+                    id: TapId::mic("default"),
+                    ..SupervisorConfig::default()
+                }
+            } else {
+                SupervisorConfig::system_mix(&plat.caps())
+            };
+            let mut sup = CaptureSupervisor::new(config, clock.clone(), open, make_sink);
+            let watch = sup.watch_devices(&*plat);
             println!(
                 "[{name}] watch_devices: {}",
                 if watch.is_ok() { "ok" } else { "failed" }

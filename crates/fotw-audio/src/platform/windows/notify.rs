@@ -42,26 +42,21 @@ struct Notifier {
     signal: Arc<DeviceChangeSignal>,
     /// Ours, drained by the watcher thread for the event bus.
     forward: Arc<DeviceChangeSignal>,
-}
-
-impl Notifier {
-    fn raise(&self, kind: DeviceChangeKind) {
-        self.signal.raise(kind);
-        self.forward.raise(kind);
-    }
+    /// Which default endpoint this watcher follows. None follows both.
+    selected: Option<DeviceChangeKind>,
 }
 
 impl IMMNotificationClient_Impl for Notifier_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> ::windows::core::Result<()> {
-        self.raise(DeviceChangeKind::DeviceList);
+        self.signal.raise(DeviceChangeKind::DeviceList);
         Ok(())
     }
     fn OnDeviceAdded(&self, _: &PCWSTR) -> ::windows::core::Result<()> {
-        self.raise(DeviceChangeKind::DeviceList);
+        self.signal.raise(DeviceChangeKind::DeviceList);
         Ok(())
     }
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> ::windows::core::Result<()> {
-        self.raise(DeviceChangeKind::DeviceList);
+        self.signal.raise(DeviceChangeKind::DeviceList);
         Ok(())
     }
     fn OnDefaultDeviceChanged(
@@ -70,9 +65,13 @@ impl IMMNotificationClient_Impl for Notifier_Impl {
         role: ERole,
         _: &PCWSTR,
     ) -> ::windows::core::Result<()> {
-        if let Some(kind) = wasapi_core::default_change_kind(flow.0, role.0) {
-            self.raise(kind);
-        }
+        wasapi_core::route_default_change(
+            flow.0,
+            role.0,
+            self.selected,
+            &self.signal,
+            &self.forward,
+        );
         Ok(())
     }
     fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> ::windows::core::Result<()> {
@@ -123,6 +122,7 @@ impl Drop for DeviceWatcher {
 pub(super) fn watch(
     signal: Arc<DeviceChangeSignal>,
     bus: Arc<EventBus>,
+    selected: Option<DeviceChangeKind>,
 ) -> Result<DeviceWatcher, TapError> {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), TapError>>(1);
@@ -147,6 +147,7 @@ pub(super) fn watch(
             let client: IMMNotificationClient = Notifier {
                 signal,
                 forward: forward.clone(),
+                selected,
             }
             .into();
             // SAFETY: registers a live interface; unregistered below on this

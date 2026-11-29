@@ -155,6 +155,16 @@ pub trait AudioPlatform: Send + Sync {
         Ok(Box::new(()))
     }
 
+    /// Install device notifications for one capture leg. Backends whose route
+    /// changes affect both legs can use the shared watcher.
+    fn watch_devices_for(
+        &self,
+        _tap: &TapId,
+        signal: Arc<DeviceChangeSignal>,
+    ) -> Result<Box<dyn DeviceWatch>, TapError> {
+        self.watch_devices(signal)
+    }
+
     /// Whether anything on this machine is currently rendering output audio.
     ///
     /// The corroborating evidence for CAP-05's silence rule: bit-exact zero

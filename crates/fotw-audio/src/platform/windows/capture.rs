@@ -28,11 +28,8 @@
 //! Endpoint loopback is fed by the render engine, and the engine only runs an
 //! endpoint while some render stream on it is active. With nothing playing,
 //! documentation is silent and hardware reports agree that loopback delivers
-//! *no packets at all* — not silent packets. The layer above writes samples
-//! positionally and treats 5 s without buffers as a stall (the supervisor's
-//! default watchdog), so a quiet stretch would either be torn down as a fault
-//! or, once recovery gave up, silently shorten the system leg and shift
-//! everything after it against the mic leg.
+//! *no packets at all*. Without samples during quiet stretches, the archive
+//! may fall behind the mic leg.
 //!
 //! The seam has no way to say "idle, the timeline continues": a padded buffer
 //! can only be marked `SILENT`, which is also what recorded silence looks
@@ -42,12 +39,11 @@
 //! adds nothing audible to the mix). That keeps the engine running, so
 //! loopback keeps delivering *real* packets from the device clock through
 //! every quiet stretch — the timeline is the device's own, nothing is
-//! synthesised, and a genuinely dead endpoint still starves the watchdog.
+//! synthesised.
 //! Costs, stated honestly: while recording, Fly appears as an audio session
 //! in the volume mixer and the endpoint counts as in use (which can hold off
 //! idle sleep). The keepalive is required: a system tap that cannot open it
-//! fails to start rather than running in a mode whose quiet stretches the
-//! layer above would misread.
+//! fails to start because it cannot maintain that timeline.
 //!
 //! What has and has not been seen: with another application's render session
 //! open on the endpoint, loopback delivered a packet every 10 ms through tone
@@ -107,8 +103,8 @@ use crate::frames::FrameSink;
 use crate::ids::{DeviceId, TapId};
 use crate::platform::wasapi_core::{
     self, CaptureCounters, CaptureStats, ClockBridge, Delivery, DisconnectReason, Encoding, Layout,
-    PacketBytes, PacketClock, PacketMeta, RawMixFormat, RunFault, Signalled, StartWait, SubFormat,
-    WAVE_FORMAT_EXTENSIBLE,
+    PacketBytes, PacketClock, PacketMeta, PendingStart, RawMixFormat, RunFault, Signalled,
+    StartWait, SubFormat, WAVE_FORMAT_EXTENSIBLE,
 };
 
 /// Bounded wait per wakeup, in milliseconds.
@@ -131,13 +127,25 @@ pub(super) enum Leg {
     Loopback,
 }
 
+impl Leg {
+    fn reserve_start(&self) -> Result<PendingStart, TapError> {
+        static MIC: AtomicBool = AtomicBool::new(false);
+        static LOOPBACK: AtomicBool = AtomicBool::new(false);
+
+        PendingStart::acquire(match self {
+            Self::Mic => &MIC,
+            Self::Loopback => &LOOPBACK,
+        })
+    }
+}
+
 /// A WASAPI capture stream behind the seam.
 pub struct WasapiTap {
     id: TapId,
     leg: Leg,
     hint: StreamFormat,
     running: Option<Running>,
-    /// A capture thread that did not finish within [`STOP_TIMEOUT`]. Kept so
+    /// A capture thread that did not finish within the start or stop deadline. Kept so
     /// a later `stop()` can still confirm it, and so `start()` refuses to run
     /// two streams for one tap.
     orphan: Option<JoinHandle<()>>,
@@ -241,12 +249,13 @@ impl crate::tap::AudioTap for WasapiTap {
             return Err(TapError::AlreadyRunning);
         }
         self.confirm_orphan()?;
+        let pending = self.leg.reserve_start()?;
         // Fix the host-clock epoch on the control thread, before any packet.
         let _ = clock::host_ns();
 
         let stop = Arc::new(AtomicBool::new(false));
         let format_changed = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(0);
         let job = Job {
             id: self.id.clone(),
             leg: self.leg.clone(),
@@ -256,6 +265,7 @@ impl crate::tap::AudioTap for WasapiTap {
             counters: self.counters.clone(),
             bus: self.bus.clone(),
             ready: ready_tx,
+            pending,
         };
         let name = if matches!(self.leg, Leg::Loopback) {
             "fotw-wasapi-system"
@@ -329,6 +339,7 @@ struct Job {
     counters: Arc<CaptureCounters>,
     bus: Arc<EventBus>,
     ready: mpsc::SyncSender<Result<StreamFormat, TapError>>,
+    pending: PendingStart,
 }
 
 /// Why the capture loop ended.
@@ -354,26 +365,30 @@ impl Job {
                 return;
             }
         };
-        let mut stream = match Stream::open(&self.leg, &self.id) {
-            Ok(s) => s,
+        let mut stream = match wasapi_core::open_and_start(
+            &self.stop,
+            || Stream::open(&self.leg, &self.id),
+            |stream| stream.start(&self.id, &self.stop),
+        ) {
+            Ok(Some(s)) => s,
+            Ok(None) => return,
             Err(e) => {
                 let _ = self.ready.send(Err(e));
                 return;
             }
         };
-        if let Err(e) = stream.start(&self.id) {
-            let _ = self.ready.send(Err(e));
+        if self.stop.load(Ordering::Acquire) || self.ready.send(Ok(stream.format)).is_err() {
+            stream.stop_native();
             return;
         }
-        let _ = self.ready.send(Ok(stream.format));
+        // A receiver accepted this start. Failed or abandoned starts hold the
+        // slot through teardown so a replacement cannot overlap them.
+        drop(self.pending);
         let mmcss = Mmcss::register();
         let _ = mmcss.registered();
 
-        // A panic in the sink unwinds out of the loop between a GetBuffer and
-        // its ReleaseBuffer. That is harmless, because the stream is stopped
-        // and dropped below, inside the apartment, in field order; what must
-        // not happen is that nobody hears of it (the leg would just stop
-        // until the stall watchdog fired), so it becomes a reported exit.
+        // Sink callbacks run after packet release. Stop the stream before
+        // reporting a panic so supervision can recover.
         let exit =
             wasapi_core::catch_panic(|| stream.run(&mut *self.sink, &self.stop, &self.counters))
                 .unwrap_or_else(Exit::Panicked);
@@ -567,6 +582,7 @@ struct Stream {
     /// The engine's buffer, in frames: no packet is longer.
     buffer_frames: u32,
     clock: PacketClock,
+    packet_bytes: Vec<u8>,
     scratch: Vec<f32>,
     reason: Arc<AtomicU8>,
     session: Option<SessionRegistration>,
@@ -685,14 +701,20 @@ impl Stream {
 
         // A whole engine buffer per sink call; larger packets are chunked.
         // Checked before anything is allocated from it.
-        let scratch = vec![0.0; wasapi_core::scratch_samples(buffer_frames, format)?];
+        let samples = wasapi_core::scratch_samples(buffer_frames, format)?;
+        let block_align = usize::from(raw.block_align);
+        let packet_capacity = wasapi_core::packet_len(buffer_frames, buffer_frames, block_align)
+            .ok_or_else(|| {
+                TapError::platform("the audio engine's packet does not fit in memory")
+            })?;
         Ok(Self {
             format,
             encoding,
-            block_align: usize::from(raw.block_align),
+            block_align,
             buffer_frames,
             clock: PacketClock::new(format.sample_rate_hz),
-            scratch,
+            packet_bytes: vec![0; packet_capacity],
+            scratch: vec![0.0; samples],
             reason,
             session,
             keepalive,
@@ -701,12 +723,18 @@ impl Stream {
         })
     }
 
-    fn start(&self, tap: &TapId) -> Result<(), TapError> {
+    fn start(&self, tap: &TapId, stop: &AtomicBool) -> Result<(), TapError> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if let Some(k) = &self.keepalive {
             // SAFETY: plain COM call on an initialised, prefilled client.
             unsafe { k.client.Start() }.map_err(|e| {
                 wasapi_core::open_error(code(&e), "system audio keepalive start", tap, None)
             })?;
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
         }
         // SAFETY: plain COM call on an initialised client.
         unsafe { self.stream.client().Start() }
@@ -802,7 +830,7 @@ impl Stream {
         }
     }
 
-    /// Read, deliver and release one packet. `Ok(None)` is
+    /// Read, release and deliver one packet. `Ok(None)` is
     /// `AUDCLNT_S_BUFFER_EMPTY`: nothing has happened yet — not silence, and
     /// nothing is delivered for it.
     fn read_packet(
@@ -866,18 +894,24 @@ impl Stream {
             channels: usize::from(self.format.channels),
             block_align: self.block_align,
         };
-        let delivery = wasapi_core::deliver(
-            &mut self.clock,
-            meta,
-            bridge,
+        wasapi_core::dispatch_packet(
             bytes,
-            layout,
-            &mut self.scratch,
-            sink,
-            c,
-        );
-        // SAFETY: releases exactly the packet obtained above, on this thread.
-        unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|e| code(&e))?;
-        Ok(Some(delivery))
+            &mut self.packet_bytes,
+            // SAFETY: releases exactly the packet obtained above, on this thread.
+            || unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|e| code(&e)),
+            |bytes| {
+                wasapi_core::deliver(
+                    &mut self.clock,
+                    meta,
+                    bridge,
+                    bytes,
+                    layout,
+                    &mut self.scratch,
+                    sink,
+                    c,
+                )
+            },
+        )
+        .map(Some)
     }
 }

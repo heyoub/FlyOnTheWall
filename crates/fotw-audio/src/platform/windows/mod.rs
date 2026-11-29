@@ -44,7 +44,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use crate::activity::{ActivityProbe, ActivitySnapshot};
-use crate::device_change::DeviceChangeSignal;
+use crate::device_change::{DeviceChangeKind, DeviceChangeSignal};
 use crate::error::TapError;
 use crate::events::{EventBus, PlatformEvent};
 use crate::format::FormatRequest;
@@ -218,7 +218,22 @@ impl AudioPlatform for WindowsPlatform {
         &self,
         signal: Arc<DeviceChangeSignal>,
     ) -> Result<Box<dyn DeviceWatch>, TapError> {
-        Ok(Box::new(notify::watch(signal, self.bus.clone())?))
+        Ok(Box::new(notify::watch(signal, self.bus.clone(), None)?))
+    }
+
+    fn watch_devices_for(
+        &self,
+        tap: &TapId,
+        signal: Arc<DeviceChangeSignal>,
+    ) -> Result<Box<dyn DeviceWatch>, TapError> {
+        let selected = if tap.is_mic() {
+            Some(DeviceChangeKind::DefaultInput)
+        } else if tap.is_system() {
+            Some(DeviceChangeKind::DefaultOutput)
+        } else {
+            None
+        };
+        Ok(Box::new(notify::watch(signal, self.bus.clone(), selected)?))
     }
 }
 

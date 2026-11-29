@@ -903,6 +903,69 @@ pub(crate) fn deliver(
     Delivery::Delivered
 }
 
+/// Copy native bytes to storage owned by the stream before releasing the packet
+/// and invoking any sink callbacks.
+pub(crate) fn dispatch_packet(
+    bytes: PacketBytes<'_>,
+    storage: &mut [u8],
+    release: impl FnOnce() -> Result<(), i32>,
+    deliver: impl FnOnce(PacketBytes<'_>) -> Delivery,
+) -> Result<Delivery, i32> {
+    let bytes = match bytes {
+        PacketBytes::Data(data) => storage
+            .get_mut(..data.len())
+            .map(|copy| {
+                copy.copy_from_slice(data);
+                PacketBytes::Data(copy)
+            })
+            .ok_or(E_UNEXPECTED),
+        PacketBytes::Silent => Ok(PacketBytes::Silent),
+        PacketBytes::Null => Ok(PacketBytes::Null),
+    };
+    release()?;
+    bytes.map(deliver)
+}
+
+/// A worker holds this until its start is accepted or its resources are gone.
+/// It stays with the worker if the caller times out.
+pub(crate) struct PendingStart(&'static std::sync::atomic::AtomicBool);
+
+impl PendingStart {
+    pub(crate) fn acquire(slot: &'static std::sync::atomic::AtomicBool) -> Result<Self, TapError> {
+        use std::sync::atomic::Ordering;
+
+        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| {
+                TapError::platform("a previous start for this audio leg is still pending")
+            })?;
+        Ok(Self(slot))
+    }
+}
+
+impl Drop for PendingStart {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn open_and_start<S>(
+    stop: &std::sync::atomic::AtomicBool,
+    open: impl FnOnce() -> Result<S, TapError>,
+    start: impl FnOnce(&S) -> Result<(), TapError>,
+) -> Result<Option<S>, TapError> {
+    use std::sync::atomic::Ordering;
+
+    if stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let stream = open()?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    start(&stream)?;
+    Ok(Some(stream))
+}
+
 // ------------------------------------------------------------ panics
 
 /// Run `f`, turning a panic into its message.
@@ -937,7 +1000,9 @@ pub(crate) enum StartWait {
 /// The error `start()` reports when its capture thread did not answer.
 pub(crate) fn start_failure(wait: StartWait) -> TapError {
     match wait {
-        StartWait::TimedOut => TapError::platform("the WASAPI stream did not start within 5 s"),
+        StartWait::TimedOut => {
+            TapError::platform("the stream did not start within 5 s; the attempt was cancelled")
+        }
         StartWait::Disconnected(Err(message)) => TapError::platform(format!(
             "the WASAPI capture thread panicked while starting: {message}"
         )),
@@ -1140,6 +1205,23 @@ pub(crate) const fn default_change_kind(flow: i32, role: i32) -> Option<DeviceCh
         FLOW_RENDER => Some(DeviceChangeKind::DefaultOutput),
         FLOW_CAPTURE => Some(DeviceChangeKind::DefaultInput),
         _ => None,
+    }
+}
+
+pub(crate) fn route_default_change(
+    flow: i32,
+    role: i32,
+    selected: Option<DeviceChangeKind>,
+    signal: &crate::DeviceChangeSignal,
+    forward: &crate::DeviceChangeSignal,
+) {
+    if let Some(kind) = default_change_kind(flow, role)
+        && selected.is_none_or(|selected| selected == kind)
+    {
+        signal.raise(kind);
+        if kind == DeviceChangeKind::DefaultOutput {
+            forward.raise(kind);
+        }
     }
 }
 
@@ -2207,23 +2289,48 @@ mod tests {
         let counters = CaptureCounters::default();
         let mut scratch = vec![0.0; 9_600 * 2];
         let mut sink = Fragile::default();
+        let mut storage = vec![0; data.len()];
+        let released = std::cell::Cell::new(0);
+        let callback_release_count = std::cell::Cell::new(0);
         let caught = catch_panic(|| {
-            for pos in [0u64, 480, 960] {
+            for pos in [0u64, 960, 1440] {
                 let qpc = 1_000_000_000 + pos * 1_000_000_000 / 48_000;
-                deliver(
-                    &mut c,
-                    packet(pos, 480, qpc, 0),
-                    bridge(qpc + 12_000_000, qpc + 12_000_000),
+                let result = dispatch_packet(
                     PacketBytes::Data(&data),
-                    STEREO_F32,
-                    &mut scratch,
-                    &mut sink,
-                    &counters,
+                    &mut storage,
+                    || {
+                        released.set(released.get() + 1);
+                        Ok(())
+                    },
+                    |bytes| {
+                        callback_release_count.set(released.get());
+                        deliver(
+                            &mut c,
+                            packet(pos, 480, qpc, 0),
+                            bridge(qpc + 12_000_000, qpc + 12_000_000),
+                            bytes,
+                            STEREO_F32,
+                            &mut scratch,
+                            &mut sink,
+                            &counters,
+                        )
+                    },
                 );
+                assert_eq!(result, Ok(Delivery::Delivered));
             }
         });
         let message = caught.unwrap_err();
         assert!(message.contains("sink bug"), "{message}");
+        assert_eq!(
+            released.get(),
+            2,
+            "the packet was released despite a sink panic"
+        );
+        assert_eq!(
+            callback_release_count.get(),
+            2,
+            "release precedes delivery, even when delivery starts with gap padding"
+        );
         let tap = TapId::mic("x");
         report_panic(&mut sink, &tap, &message);
         assert_eq!(sink.transient, 1, "the supervisor rebuilds on this at once");
@@ -2237,6 +2344,105 @@ mod tests {
         };
         report_panic(&mut worse, &tap, "first");
         assert_eq!((worse.errors.len(), worse.transient), (2, 1));
+    }
+
+    #[test]
+    fn an_open_that_returns_after_cancellation_never_starts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let stop = AtomicBool::new(false);
+        let started = AtomicBool::new(false);
+        static SLOT: AtomicBool = AtomicBool::new(false);
+        let (opening, opening_rx) = mpsc::channel();
+        let (unblock, unblock_rx) = mpsc::channel();
+        let (ready, ready_rx) = mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let unblock = unblock;
+            let stop = &stop;
+            let started = &started;
+            let worker = scope.spawn(move || {
+                let Ok(_pending) = PendingStart::acquire(&SLOT) else {
+                    return;
+                };
+                let stream = open_and_start(
+                    stop,
+                    || {
+                        opening
+                            .send(())
+                            .map_err(|e| TapError::platform(e.to_string()))?;
+                        unblock_rx
+                            .recv()
+                            .map_err(|e| TapError::platform(e.to_string()))
+                    },
+                    |&()| {
+                        started.store(true, Ordering::Release);
+                        Ok(())
+                    },
+                );
+                let _ = ready.send(stream);
+            });
+            assert_eq!(opening_rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+            assert!(matches!(
+                ready_rx.recv_timeout(Duration::ZERO),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            stop.store(true, Ordering::Release);
+            assert!(
+                PendingStart::acquire(&SLOT).is_err(),
+                "retry overlapped a pending start"
+            );
+            assert!(unblock.send(()).is_ok());
+            assert!(worker.join().is_ok());
+        });
+
+        assert!(!started.load(Ordering::Acquire), "late open called start");
+        assert!(matches!(ready_rx.try_recv(), Ok(Ok(None))));
+        assert!(
+            PendingStart::acquire(&SLOT).is_ok(),
+            "retry was blocked after the worker exited"
+        );
+    }
+
+    #[test]
+    fn console_default_changes_reach_only_the_matching_leg() {
+        use DeviceChangeKind::{DefaultInput, DefaultOutput};
+
+        let mic = crate::DeviceChangeSignal::default();
+        let system = crate::DeviceChangeSignal::default();
+        let forward = crate::DeviceChangeSignal::default();
+        for (flow, role, expected) in [
+            (FLOW_RENDER, ROLE_CONSOLE, Some(DefaultOutput)),
+            (FLOW_CAPTURE, ROLE_CONSOLE, Some(DefaultInput)),
+            (FLOW_RENDER, 1, None),
+            (FLOW_CAPTURE, 2, None),
+            (2, ROLE_CONSOLE, None),
+        ] {
+            route_default_change(flow, role, Some(DefaultInput), &mic, &forward);
+            route_default_change(flow, role, Some(DefaultOutput), &system, &forward);
+            assert_eq!(
+                mic.take().kinds(),
+                expected
+                    .into_iter()
+                    .filter(|k| *k == DefaultInput)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                system.take().kinds(),
+                expected
+                    .into_iter()
+                    .filter(|k| *k == DefaultOutput)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                forward.take().kinds(),
+                expected
+                    .into_iter()
+                    .filter(|k| *k == DefaultOutput)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

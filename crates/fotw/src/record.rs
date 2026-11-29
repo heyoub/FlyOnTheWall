@@ -194,22 +194,15 @@ pub fn record(root: PathBuf, seconds: u64, system_scope: SystemScope) -> Result<
         // documented macOS tap shape and is only ever used for the counter's
         // frame total, which nothing branches on.
         CaptureSupervisor::new(
-            SupervisorConfig {
-                id: TapId::system_default(),
-                ..SupervisorConfig::default()
-            },
+            SupervisorConfig::system_mix(&plat.caps()),
             Arc::clone(&clock),
             move || plat.open_system(system_scope.clone(), FormatRequest::any()),
             move || slot.sink(Arc::clone(&counters), 2),
         )
     };
-    let sys_format = system
-        .start()
-        .map_err(|e| format!("could not start the system tap: {e}"))?;
-
     // The listeners for CAP-06. The guard must outlive the recording: dropping
     // it unregisters them with no diagnostic anywhere.
-    let _system_watch = match plat.watch_devices(system.signal()) {
+    let _system_watch = match system.watch_devices(&*plat) {
         Ok(guard) => Some(guard),
         Err(e) => {
             eprintln!("  ! device-change notifications unavailable: {e}");
@@ -217,6 +210,9 @@ pub fn record(root: PathBuf, seconds: u64, system_scope: SystemScope) -> Result<
             None
         }
     };
+    let sys_format = system
+        .start()
+        .map_err(|e| format!("could not start the system tap: {e}"))?;
 
     // The mic leg: a separate device, a separate IOProc and a separate ring.
     // Never fused into one aggregate — see fotw_audio::platform::macos::mic.
@@ -237,6 +233,7 @@ pub fn record(root: PathBuf, seconds: u64, system_scope: SystemScope) -> Result<
             move || slot.sink(Arc::clone(&counters), 1),
         )
     };
+    let _mic_watch = mic.watch_devices(&*plat).ok();
     let mic_format = mic
         .start_recovering()
         .map_err(|e| eprintln!("  ! mic unavailable; recovery scheduled: {e}"))
@@ -249,7 +246,6 @@ pub fn record(root: PathBuf, seconds: u64, system_scope: SystemScope) -> Result<
     } else {
         TapActivity::default()
     };
-    let _mic_watch = plat.watch_devices(mic.signal()).ok();
     // Reserve an archive format even when the device's native format is unknown.
     let mic_archive =
         mic_format.unwrap_or(StreamFormat::new(16_000, 1, fotw_audio::SampleFormat::F32));
