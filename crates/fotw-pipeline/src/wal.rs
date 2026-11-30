@@ -1060,13 +1060,12 @@ pub(crate) fn verify_encoded_track(
     file.sync_all()
 }
 
-/// Read a session's manifest.
+/// Read a session's manifest independently of its audio and transcript.
 ///
-/// `pub(crate)` rather than private because [`crate::promote`] is the other
-/// half of this file's life cycle and has to read and rewrite the same
-/// document; duplicating the reader there would be two definitions of what a
-/// session directory is.
-pub(crate) fn read_manifest(dir: &Path) -> std::io::Result<Manifest> {
+/// # Errors
+///
+/// Returns an error if the manifest cannot be opened, read, or deserialized.
+pub fn read_manifest(dir: &Path) -> std::io::Result<Manifest> {
     let mut s = String::new();
     File::open(dir.join("manifest.json"))?.read_to_string(&mut s)?;
     serde_json::from_str(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
