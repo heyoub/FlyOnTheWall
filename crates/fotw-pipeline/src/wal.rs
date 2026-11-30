@@ -46,7 +46,7 @@
 //! source of truth until something else provably is.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -407,11 +407,32 @@ pub struct SttRecord {
 /// Default time to drain both tracks after the pump observes Stop.
 pub const CAPTURE_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The wall and monotonic representations of the same capture start.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureEpoch {
+    /// Capture-domain nanoseconds used by native packet stamps.
+    pub host_ns: u64,
+    /// The same origin expressed as UNIX epoch milliseconds.
+    pub wall_ms: u64,
+}
+impl CaptureEpoch {
+    /// Pair a wall-clock read with a monotonic read before starting capture.
+    pub fn sample(host_ns: impl FnOnce() -> u64) -> Self {
+        let wall_ms = now_ms();
+        Self {
+            host_ns: host_ns(),
+            wall_ms,
+        }
+    }
+}
+
 /// A live session being written to disk.
 #[derive(Debug)]
 pub struct SessionWal {
     samples_written: [u64; 2],
     capture_end: Option<(u64, u64)>,
+    capture_horizon: Option<(u64, u64)>,
+    compact_capture_gaps: bool,
     dir: PathBuf,
     manifest: Manifest,
     system: BufWriter<File>,
@@ -507,6 +528,16 @@ impl SessionWal {
         system: TrackFormat,
         mic: Option<TrackFormat>,
     ) -> std::io::Result<Self> {
+        Self::create_with_epoch(root, system, mic, None)
+    }
+
+    /// Create the files once the formats are known using the original epoch.
+    pub fn create_with_epoch(
+        root: impl AsRef<Path>,
+        system: TrackFormat,
+        mic: Option<TrackFormat>,
+        epoch: Option<CaptureEpoch>,
+    ) -> std::io::Result<Self> {
         let (id, dir) = reserve_session_dir(root.as_ref(), session_id)?;
         let capture_owner = crate::capture_clock::CaptureOwner::create(&dir)?;
 
@@ -514,8 +545,8 @@ impl SessionWal {
             id,
             sample_rate_hz: system.sample_rate_hz,
             channels: system.channels,
-            started_at_ms: now_ms(),
-            host_epoch_ns: 0,
+            started_at_ms: epoch.map_or_else(now_ms, |epoch| epoch.wall_ms),
+            host_epoch_ns: epoch.map_or(0, |epoch| epoch.host_ns),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             // 2 adds `encoded`; 3 adds `claim` and `promoted`; 4 adds
             // `system_format` and `mic_format`. Every one of those fields is
@@ -543,6 +574,8 @@ impl SessionWal {
             capture_owner,
             capture_checkpoint: None,
             capture_end: None,
+            capture_horizon: epoch.map(|epoch| (epoch.host_ns, epoch.host_ns)),
+            compact_capture_gaps: false,
         };
         // Write the manifest immediately: a session that crashes one second in
         // must still be identifiable as a session.
@@ -585,6 +618,66 @@ impl SessionWal {
         }
     }
 
+    /// Live output must stay behind a host-clock sample taken before testing Stop.
+    pub fn set_capture_horizon(&mut self, epoch: u64, now: u64) {
+        self.capture_horizon = Some((epoch, now));
+    }
+
+    /// Limit live reads before consuming (and potentially resampling) PCM.
+    /// After Stop, read queued audio and use the output boundary to clip it.
+    pub fn capture_input_budget(
+        &self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        converter: &fotw_dsp::archive::CaptureArchive,
+    ) -> usize {
+        let remaining = self.live_capture_samples(source, format);
+        if remaining == 0 {
+            return 0;
+        }
+        if remaining == u64::MAX {
+            return usize::MAX;
+        }
+        let frames = remaining / u64::from(format.channels);
+        usize::try_from(converter.input_budget(frames)).unwrap_or(usize::MAX)
+    }
+
+    /// Available archive samples, excluding the future while recording.
+    pub fn live_capture_samples(
+        &self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+    ) -> u64 {
+        self.capture_horizon
+            .filter(|_| self.capture_end.is_none())
+            .map_or(u64::MAX, |(epoch, now)| {
+                self.samples_before_host(source, format, epoch, now).1
+            })
+    }
+
+    /// Once the drain budget expires, process PCM without materializing gaps.
+    pub fn compact_capture_gaps(&mut self) {
+        self.compact_capture_gaps = true;
+    }
+
+    /// Whether the stopped pump is spending work on PCM only.
+    pub fn compacts_capture_gaps(&self) -> bool {
+        self.compact_capture_gaps
+    }
+
+    /// Elapsed endpoint time known at this pump turn, before or after Stop.
+    pub fn capture_clock_ms(&self) -> Option<u64> {
+        let (epoch, now) = self.capture_end.or(self.capture_horizon)?;
+        Some(now.saturating_sub(epoch).div_ceil(1_000_000))
+    }
+
+    /// Elapsed endpoint time frozen at Stop, rounded up to cover the last
+    /// whole sample in the millisecond-resolution recovery checkpoint.
+    pub fn capture_elapsed_ms(&self) -> Option<u64> {
+        let (epoch, stop) = self.capture_end?;
+        Some(stop.saturating_sub(epoch).div_ceil(1_000_000))
+    }
+
     /// Set the upper bound for the endpoint recording's remaining writes.
     pub fn freeze_capture_end(&mut self, epoch_ns: u64, stop_ns: u64) {
         let (epoch_ns, stop_ns) = *self.capture_end.get_or_insert((epoch_ns, stop_ns));
@@ -599,6 +692,20 @@ impl SessionWal {
     pub fn cap_capture_host(&self, host_ns: u64) -> u64 {
         self.capture_end
             .map_or(host_ns, |(_, end)| host_ns.min(end))
+    }
+
+    /// Funds an already observed gap from the available track interval.
+    pub fn capture_padding(
+        &self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        samples: u64,
+    ) -> u64 {
+        let remaining = self.capture_end.map_or_else(
+            || self.live_capture_samples(source, format),
+            |(epoch, stop)| self.samples_before_host(source, format, epoch, stop).1,
+        );
+        remaining.min(samples)
     }
 
     /// PCM still in bounds for this track, including during finalization.
@@ -697,6 +804,22 @@ impl SessionWal {
             self.mark_gap(start_ms, end_ms, format!("{name}:capture-tail"))?;
         }
         Ok(samples)
+    }
+
+    /// Append an accounted silence span without allocating or writing zeros.
+    /// A later write overwrites from the new logical cursor.
+    pub fn write_sparse_silence(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        samples: u64,
+    ) -> std::io::Result<()> {
+        self.write_silence_tail(source, samples)?;
+        let writer = match source {
+            crate::replay::ReplaySource::System => &mut self.system,
+            crate::replay::ReplaySource::Mic => &mut self.mic,
+        };
+        writer.seek(SeekFrom::End(0))?;
+        Ok(())
     }
 
     /// Extend a finalized track through already-accounted missing samples.
@@ -836,7 +959,10 @@ impl SessionWal {
         mut self,
     ) -> std::io::Result<(PathBuf, crate::capture_clock::CaptureOwner)> {
         self.flush()?;
-        self.manifest.ended_at_ms = Some(now_ms());
+        self.manifest.ended_at_ms =
+            Some(self.capture_elapsed_ms().map_or_else(now_ms, |elapsed| {
+                self.manifest.started_at_ms.saturating_add(elapsed)
+            }));
         self.write_manifest()?;
         Ok((self.dir, self.capture_owner))
     }

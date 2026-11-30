@@ -41,6 +41,10 @@
 //! capture, then succeeds after teardown. On a fatal wait failure, confirm the
 //! fault is reported before releasing the injected Stop hang, followed by
 //! recovery in the same process.
+//! After a long idle period, play a distinctive burst and stop immediately.
+//! Verify the burst survives the drain and stays at its original offset. Compare
+//! the two archives, displayed duration, and transcription end boundary.
+//!
 //! Stop during startup and immediately after a reopen. Check that the archive
 //! keeps pre-Stop PCM, excludes any loopback presentation overhang, and has
 //! the same elapsed duration on both tracks. Repeat with a quiet endpoint.
@@ -362,6 +366,9 @@ mod win {
                 SupervisorConfig::system_mix(&plat.caps())
             };
             let mut sup = CaptureSupervisor::new(config, clock.clone(), open, make_sink);
+            if !is_mic {
+                sup = sup.with_endpoint_binding(&plat.caps());
+            }
             let watch = sup.watch_devices(&*plat);
             println!(
                 "[{name}] watch_devices: {}",

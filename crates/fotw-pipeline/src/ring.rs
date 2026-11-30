@@ -449,6 +449,25 @@ impl RingConsumer {
         (published, published.saturating_add(tail))
     }
 
+    /// Count immediately readable PCM before the next sparse marker.
+    pub fn capture_before_silence(&self) -> usize {
+        self.next_gap().map_or(self.slots(), |gap| {
+            usize::try_from(gap.start.saturating_sub(self.read_samples)).unwrap_or(usize::MAX)
+        })
+    }
+
+    /// Remove a silence marker at the reader, leaving subsequent PCM queued.
+    pub fn skip_silence(&mut self) -> Option<u64> {
+        let gap = self.next_gap()?;
+        if gap.start > self.read_samples {
+            return None;
+        }
+        let samples = gap.end - self.read_samples;
+        let _ = self.silence.pop();
+        self.read_samples = gap.end;
+        Some(samples)
+    }
+
     /// Surface a compact missing span once, before any of it is drained.
     pub fn take_missing_audio(&mut self) -> Option<u64> {
         let gap = self.next_gap()?;

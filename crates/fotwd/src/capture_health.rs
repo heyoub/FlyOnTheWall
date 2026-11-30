@@ -43,13 +43,7 @@ impl CaptureMonitor {
         if inner.closed {
             return;
         }
-        let unavailable = SourceCaptureStatus {
-            state: CaptureDelivery::Unavailable,
-            attempts: 0,
-            max_attempts: 0,
-            retry_in_ms: None,
-            latest_missing_ms: None,
-        };
+        let unavailable = SourceCaptureStatus::default();
         let health = inner.health.get_or_insert(CaptureHealth {
             system: unavailable,
             mic: unavailable,

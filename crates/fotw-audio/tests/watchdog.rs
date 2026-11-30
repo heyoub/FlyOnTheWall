@@ -1044,10 +1044,10 @@ fn recovery_is_abandoned_after_the_attempt_ceiling_and_says_so_once() {
 #[test]
 fn review3_second_output_switch_waits_out_the_cooldown() -> Result<(), fotw_audio::TapError> {
     let h = Harness::new();
-    let cfg = SupervisorConfig::system_mix(&fotw_audio::AudioPlatform::caps(
-        &fotw_audio::testing::MockPlatform::windows_loopback(),
-    ));
-    let mut sup = h.supervisor(cfg.clone());
+    let caps =
+        fotw_audio::AudioPlatform::caps(&fotw_audio::testing::MockPlatform::windows_loopback());
+    let cfg = SupervisorConfig::system_mix(&caps);
+    let mut sup = h.supervisor(cfg.clone()).with_endpoint_binding(&caps);
     sup.start()?;
     let signal = sup.signal();
     let activity = TapActivity::default();
@@ -1758,11 +1758,14 @@ fn sustained_health_earns_a_new_budget_before_exhaustion() {
 #[test]
 fn default_microphone_change_survives_the_rebuild_interval() {
     let h = Harness::new();
-    let mut sup = h.supervisor(SupervisorConfig {
-        endpoint_bound_system_mix: true,
-        watchdog: silent_when_idle_config(),
-        ..SupervisorConfig::default()
-    });
+    let mut sup = h
+        .supervisor(SupervisorConfig {
+            watchdog: silent_when_idle_config(),
+            ..SupervisorConfig::default()
+        })
+        .with_endpoint_binding(&fotw_audio::AudioPlatform::caps(
+            &fotw_audio::testing::MockPlatform::windows_loopback(),
+        ));
     assert!(sup.start().is_ok());
     for _ in 0..2 {
         sup.signal().raise(DeviceChangeKind::DefaultInput);

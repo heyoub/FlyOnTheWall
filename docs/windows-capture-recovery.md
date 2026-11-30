@@ -55,9 +55,18 @@ first packet before it can drain that ring. A qualified stamp selects the
 end of its missing prefix. An uncertain first stamp leaves the packet at
 the archive cursor. At a handoff the recorder finishes the old format
 converter before placing the new one. On endpoint tracks the frozen Stop
-boundary clips remaining writes and gap metadata. Finalization truncates any
-already-persisted presentation overhang or extends a missing tail sparsely
-to the same sample boundary. Inside a generation
+boundary clips writes and gap metadata. Before Stop, a host-clock sample
+bounds how far both consumers may advance, so a presentation stamp ahead of
+the host cannot be sent to transcription. Stop claims the recording before
+sampling its timestamp. Finalization extends a missing tail sparsely to the
+same sample boundary.
+
+The endpoint epoch is captured before the first watcher or tap can start.
+Its wall time and host time refer to that same instant. The manifest, capture
+checkpoint and UI use its wall representation, and gap accounting and Stop use
+its monotonic representation. Setup can contain valid mic PCM or a known gap,
+so choosing readiness would remove recorded time. The original epoch and
+Stop interval also bound reconstruction. Inside a generation
 the recorder scales native spans through the same frame-count rule as the
 converter. This keeps archive PCM and manifest offsets consistent. Captured
 digital silence remains a native packet. Gap records use millisecond
@@ -74,8 +83,16 @@ available under padding load, but its content gains the WAL's durability only
 as it reaches the archive.
 The supervisor queues startup and handoff intervals for the same bounded
 drain. An optional input that remains unavailable through a long sleep
-uses one chunk per pump turn. At the drain deadline the archive can extend
-through an accounted missing tail without running the remaining write loop.
+uses one chunk per pump turn. After the drain budget expires, an endpoint recording advances across
+silence markers and pending archive padding with sparse writes. It still
+drains accepted PCM and waits for admitted callbacks. The amount of pump work
+depends on the queued PCM and marker count. A sparse native gap restarts the
+rate converter at the discontinuity and carries its fractional frame count
+so the next packet keeps its position.
+The live transcription stream ends at its already-delivered prefix when the
+pump enters sparse drain. The archived suffix retains its original offsets
+for recovery or backfill. A live provider that lacks replay can report an
+incomplete transcript.
 
 The endpoint meter supplies positive playback evidence. The keepalive
 contributes digital zero. A zero meter reading is inconclusive, including
@@ -109,9 +126,14 @@ stopped clock or unreachable call cannot establish packet content or silence.
 macOS and Linux keep their existing notification and watchdog behavior unless
 a tap advertises an endpoint ID. Their legacy rings keep counting drops as
 before. Existing format changes still finish and replace the converter.
-The shared public `PlatformCaps` type adds `endpoint_bound_system_mix`
-relative to the base branch. Downstream exhaustive struct literals need the
-field. The shared Stop boundary and bounded archive drain apply to both
+The remaining source compatibility changes relative to the base branch are
+`PlatformCaps::endpoint_bound_system_mix`,
+`HealthEvent::CaptureWorkerStopped` (the enum is now non-exhaustive),
+and `SourceCaptureStatus::latest_missing_ms`. Existing exhaustive struct
+literals or enum matches need updating. Status literals can use
+`..SourceCaptureStatus::default()`, and the missing duration is optional in
+serialized status. `SupervisorConfig` retains its original fields.
+`CaptureSupervisor::with_endpoint_binding` takes the optional platform policy. The shared Stop boundary and bounded archive drain apply to both
 recorders. The batching allowance and periodic endpoint check apply to taps
 that return an endpoint ID.
 The Windows stop deadline, sleep/wake behavior, quiet engine and native clock

@@ -44,12 +44,36 @@ impl Default for CaptureStop {
     }
 }
 
+const NO_STOP: u64 = u64::MAX;
+const STOP_CLAIMED: u64 = u64::MAX - 1;
+
 impl CaptureStop {
+    /// Claim Stop before sampling the clock, so a concurrent writer cannot
+    /// advance past a timestamp that is still being sampled.
+    pub fn request(&self, clock: &dyn Clock) {
+        if self
+            .0
+            .requested
+            .compare_exchange(NO_STOP, STOP_CLAIMED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.0
+                .requested
+                .store(clock.now_ns().min(STOP_CLAIMED - 1), Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the first Stop has claimed this recording.
+    #[must_use]
+    pub fn is_requested(&self) -> bool {
+        self.0.requested.load(Ordering::SeqCst) != NO_STOP
+    }
+
     /// Freeze the boundary at the first accepted request on the capture clock.
     pub fn request_at(&self, host_ns: u64) {
         let _ = self.0.requested.compare_exchange(
             u64::MAX,
-            host_ns.min(u64::MAX - 1),
+            host_ns.min(STOP_CLAIMED - 1),
             Ordering::SeqCst,
             Ordering::SeqCst,
         );
@@ -59,7 +83,7 @@ impl CaptureStop {
     #[must_use]
     pub fn requested_at(&self) -> Option<u64> {
         let now = self.0.requested.load(Ordering::SeqCst);
-        (now != u64::MAX).then_some(now)
+        (now < STOP_CLAIMED).then_some(now)
     }
 
     pub(crate) fn admit_callback(&self) -> Option<CaptureAdmission<'_>> {
@@ -68,7 +92,7 @@ impl CaptureStop {
         // zero knows no further admitted callback can publish to the rings.
         callbacks.fetch_add(1, Ordering::SeqCst);
         let admitted = CaptureAdmission(callbacks);
-        self.requested_at().is_none().then_some(admitted)
+        (!self.is_requested()).then_some(admitted)
     }
 
     /// An admitted callback may still be publishing its samples.
@@ -136,6 +160,22 @@ pub fn epoch() -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_claim_fences_writers_even_before_timestamp_publication() {
+        struct CheckCaptureStop(CaptureStop);
+        impl Clock for CheckCaptureStop {
+            fn now_ns(&self) -> u64 {
+                assert!(self.0.is_requested());
+                assert!(self.0.requested_at().is_none());
+                assert!(self.0.admit_callback().is_none());
+                25
+            }
+        }
+        let stop = CaptureStop::default();
+        stop.request(&CheckCaptureStop(stop.clone()));
+        assert_eq!(stop.requested_at(), Some(25));
+    }
 
     #[test]
     fn stop_waits_for_admitted_callbacks_and_rejects_new_ones() {

@@ -15,7 +15,7 @@ pub const RATE: u32 = 16_000;
 pub const FORMAT: StreamFormat = StreamFormat::new(RATE, 1, SampleFormat::F32);
 pub const RING: usize = 480;
 const MS: u64 = 1_000_000;
-const SAMPLES_PER_MS: usize = RATE as usize / 1_000;
+pub const SAMPLES_PER_MS: usize = RATE as usize / 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopAt {
@@ -29,6 +29,9 @@ pub enum StopAt {
     FutureFirst,
     FutureCommitted,
     DrainDeadline,
+    DeadlineAnchor,
+    DeadlineMarker,
+    MidPublish,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,7 +79,8 @@ impl Case {
     fn stop(self) -> u64 {
         match self.stop_at {
             StopAt::BeforeFirst => 5,
-            StopAt::DrainDeadline => 30_000,
+            StopAt::DrainDeadline | StopAt::DeadlineAnchor | StopAt::DeadlineMarker => 30_000,
+            StopAt::MidPublish => 30,
             StopAt::Startup => self.first_ms + self.first_len() + 10,
             StopAt::InsideReopen
             | StopAt::AdmittedDuringReopen
@@ -86,6 +90,51 @@ impl Case {
             StopAt::FutureFirst | StopAt::FutureCommitted => self.first_ms / 2,
         }
     }
+    pub fn expected_pcm(self, leg: usize) -> Vec<Option<i16>> {
+        let stop = self.stop() as usize;
+        let mut expected = vec![None; stop];
+        match self.stop_at {
+            StopAt::DeadlineAnchor | StopAt::DeadlineMarker => {
+                place(&mut expected, 29_000, 10, 24575);
+                if self.stop_at == StopAt::DeadlineMarker {
+                    place(&mut expected, 0, 10, 8191);
+                }
+            }
+            StopAt::MidPublish if leg == 0 => place(&mut expected, 10, 10, 8191),
+            _ => {}
+        }
+        if !matches!(
+            self.stop_at,
+            StopAt::BeforeFirst
+                | StopAt::FutureFirst
+                | StopAt::FutureCommitted
+                | StopAt::DrainDeadline
+                | StopAt::DeadlineAnchor
+                | StopAt::DeadlineMarker
+                | StopAt::MidPublish
+        ) {
+            if !self.reject_first {
+                place(&mut expected, self.first(), self.first_len(), 8191);
+            }
+            place(
+                &mut expected,
+                self.first() + self.first_len(),
+                10,
+                if self.silent_next { 0 } else { 16383 },
+            );
+            if (leg == 0
+                && matches!(
+                    self.stop_at,
+                    StopAt::AdmittedDuringReopen | StopAt::BeforeRecovered
+                ))
+                || matches!(self.stop_at, StopAt::AfterRecovery | StopAt::AfterPause)
+            {
+                place(&mut expected, self.replacement(), 10, 24575);
+            }
+        }
+        expected
+    }
+
     pub fn check(self, dir: &Path) -> Result<(), String> {
         let state = SessionState::read(dir).map_err(|e| e.to_string())?;
         for (leg, name) in ["system", "mic"].into_iter().enumerate() {
@@ -99,33 +148,7 @@ impl Case {
                     stop * SAMPLES_PER_MS * 2
                 ));
             }
-            let mut expected = vec![None; stop];
-            if !matches!(
-                self.stop_at,
-                StopAt::BeforeFirst
-                    | StopAt::FutureFirst
-                    | StopAt::FutureCommitted
-                    | StopAt::DrainDeadline
-            ) {
-                if !self.reject_first {
-                    place(&mut expected, self.first(), self.first_len(), 8191);
-                }
-                place(
-                    &mut expected,
-                    self.first() + self.first_len(),
-                    10,
-                    if self.silent_next { 0 } else { 16383 },
-                );
-                if (leg == 0
-                    && matches!(
-                        self.stop_at,
-                        StopAt::AdmittedDuringReopen | StopAt::BeforeRecovered
-                    ))
-                    || matches!(self.stop_at, StopAt::AfterRecovery | StopAt::AfterPause)
-                {
-                    place(&mut expected, self.replacement(), 10, 24575);
-                }
-            }
+            let expected = self.expected_pcm(leg);
             let mut gaps = vec![0u8; stop];
             for gap in &state.manifest.gaps {
                 if gap
@@ -228,12 +251,47 @@ fn packet(sink: &mut dyn FrameSink, position: u64, ms: u64, len: u64, value: f32
         flags,
     );
 }
+struct PausingSink {
+    inner: Box<dyn FrameSink>,
+    entered: std::sync::mpsc::SyncSender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+impl FrameSink for PausingSink {
+    fn on_frames(&mut self, pcm: &[f32], stamp: CaptureTimestamp, flags: FrameFlags) {
+        if self.entered.send(()).is_ok() && self.resume.recv().is_ok() {
+            self.inner.on_frames(pcm, stamp, flags);
+        }
+    }
+    fn on_error(&mut self, error: TapError) {
+        self.inner.on_error(error);
+    }
+}
+struct Publisher {
+    ready: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl Publisher {
+    fn finish(&mut self) {
+        let _ = self.release.send(());
+        if let Some(worker) = self.worker.take() {
+            assert!(worker.join().is_ok(), "capture callback panicked");
+        }
+    }
+}
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
 pub struct Fixture {
     pub clock: Arc<ManualClock>,
     pub stop: CaptureStop,
     case: Case,
     sinks: [Sink; 2],
     turns: usize,
+    publisher: Option<Publisher>,
+    drain_started: Option<Instant>,
 }
 impl Fixture {
     pub fn new(case: Case) -> Self {
@@ -243,13 +301,28 @@ impl Fixture {
             case,
             sinks: std::array::from_fn(|_| Arc::default()),
             turns: 0,
+            publisher: None,
+            drain_started: None,
         }
     }
     pub fn supervisor(
-        &self,
+        &mut self,
         leg: usize,
-        sink_factory: impl FnMut() -> Box<dyn FrameSink> + Send + 'static,
+        mut sink_factory: impl FnMut() -> Box<dyn FrameSink> + Send + 'static,
     ) -> CaptureSupervisor {
+        let pause = if leg == 0 && self.case.stop_at == StopAt::MidPublish {
+            let (entered, ready) = std::sync::mpsc::sync_channel(0);
+            let (release, resume) = std::sync::mpsc::channel();
+            self.publisher = Some(Publisher {
+                ready,
+                release,
+                worker: None,
+            });
+            Some((entered, resume))
+        } else {
+            None
+        };
+        let mut pause = pause;
         let (sink, stop, case) = (self.sinks[leg].clone(), self.stop.clone(), self.case);
         let id = if leg == 0 {
             TapId::system_default()
@@ -274,7 +347,17 @@ impl Fixture {
                     replacement,
                 }))
             },
-            sink_factory,
+            move || {
+                let inner = sink_factory();
+                match pause.take() {
+                    Some((entered, resume)) => Box::new(PausingSink {
+                        inner,
+                        entered,
+                        resume,
+                    }),
+                    None => inner,
+                }
+            },
         );
         supervisor.set_stop(self.stop.clone());
         supervisor
@@ -332,8 +415,49 @@ pub fn begin() {
         f.turns += 1;
         let case = f.case;
         assert!(f.turns <= 48, "edge fixture stuck: {case:?}");
+        if case.stop_at == StopAt::MidPublish {
+            if f.turns == 1 {
+                let mut sink = f.sinks[0].lock().ok().and_then(|mut slot| slot.take());
+                if let Some(publisher) = f.publisher.as_mut() {
+                    publisher.worker = Some(std::thread::spawn(move || {
+                        if let Some(sink) = sink.as_deref_mut() {
+                            packet(sink, 0, 10, 10, 0.25, false);
+                        }
+                    }));
+                    assert!(publisher.ready.recv_timeout(Duration::from_secs(1)).is_ok());
+                }
+                f.request();
+            } else if let Some(publisher) = f.publisher.as_mut() {
+                publisher.finish();
+            }
+            return;
+        }
+        if matches!(
+            case.stop_at,
+            StopAt::DeadlineAnchor | StopAt::DeadlineMarker
+        ) {
+            assert!(f.turns <= 4, "deadline still materialized a long gap");
+            if f.turns == 1 {
+                for sink in &f.sinks {
+                    if let Ok(mut slot) = sink.lock()
+                        && let Some(sink) = slot.as_deref_mut()
+                    {
+                        if case.stop_at == StopAt::DeadlineMarker {
+                            packet(sink, 0, 0, 10, 0.25, false);
+                            sink.on_missing_audio(28_990 * SAMPLES_PER_MS as u64);
+                        }
+                        packet(sink, 29_000, 29_000, 10, 0.75, false);
+                    }
+                }
+                f.request();
+            }
+            return;
+        }
         if case.stop_at == StopAt::DrainDeadline {
-            assert_eq!(f.turns, 1, "pump continued beyond its drain deadline");
+            assert!(f.turns <= 4, "deadline still materialized a long gap");
+            if f.turns > 1 {
+                return;
+            }
             for sink in &f.sinks {
                 if let Ok(mut slot) = sink.lock()
                     && let Some(sink) = slot.as_deref_mut()
@@ -346,6 +470,12 @@ pub fn begin() {
         }
         match f.turns {
             1 => {
+                let now = if case.stop_at == StopAt::FutureCommitted {
+                    case.stop()
+                } else {
+                    (case.first_ms + case.first_len() + 10).min(case.stop())
+                };
+                f.advance_to(now);
                 if case.stop_at == StopAt::BeforeFirst {
                     f.request();
                 } else if !case.race_first {
@@ -365,6 +495,9 @@ pub fn begin() {
                     | StopAt::FutureFirst
                     | StopAt::FutureCommitted
                     | StopAt::DrainDeadline
+                    | StopAt::DeadlineAnchor
+                    | StopAt::DeadlineMarker
+                    | StopAt::MidPublish
             ) =>
             {
                 f.advance_to(case.reopen());
@@ -375,6 +508,9 @@ pub fn begin() {
                         sink.on_error(TapError::StreamFormatChanged);
                     }
                 }
+            }
+            4 if matches!(case.stop_at, StopAt::AfterRecovery | StopAt::AfterPause) => {
+                f.advance_to(case.reopen() + 10);
             }
             10 if matches!(case.stop_at, StopAt::AfterRecovery | StopAt::AfterPause) => {
                 f.advance_to(case.stop());
@@ -456,6 +592,9 @@ impl Case {
             StopAt::FutureFirst,
             StopAt::FutureCommitted,
             StopAt::DrainDeadline,
+            StopAt::DeadlineAnchor,
+            StopAt::DeadlineMarker,
+            StopAt::MidPublish,
         ]
         .into_iter()
         .map(move |stop_at| Self {
@@ -467,6 +606,9 @@ impl Case {
                         | StopAt::FutureFirst
                         | StopAt::FutureCommitted
                         | StopAt::DrainDeadline
+                        | StopAt::DeadlineAnchor
+                        | StopAt::DeadlineMarker
+                        | StopAt::MidPublish
                 ),
             ..self
         })
@@ -474,21 +616,31 @@ impl Case {
 }
 
 pub fn drain_time(now: Instant) -> Instant {
-    thread_local! { static DRAIN_STARTED: RefCell<Option<Instant>> = const {RefCell::new(None)}; }
-    SCRIPT.with_borrow(|script| {
-        if script
-            .as_ref()
-            .is_none_or(|f| f.case.stop_at != StopAt::DrainDeadline)
-        {
+    SCRIPT.with_borrow_mut(|script| {
+        let Some(f) = script else { return now };
+        if !matches!(
+            f.case.stop_at,
+            StopAt::DrainDeadline | StopAt::DeadlineAnchor | StopAt::DeadlineMarker
+        ) {
             return now;
         }
-        DRAIN_STARTED.with_borrow_mut(|stored| {
-            if let Some(started) = stored.take() {
-                started + Duration::from_secs(10)
-            } else {
-                *stored = Some(now);
-                now
-            }
-        })
+        if let Some(started) = f.drain_started {
+            started + Duration::from_secs(10)
+        } else {
+            f.drain_started = Some(now);
+            now
+        }
     })
+}
+
+pub fn assert_write(end: u64) {
+    SCRIPT.with_borrow(|script| {
+        if let Some(f) = script {
+            assert!(
+                end <= f.case.stop() * SAMPLES_PER_MS as u64,
+                "capture wrote {end} samples, beyond Stop in {:?}",
+                f.case
+            );
+        }
+    });
 }

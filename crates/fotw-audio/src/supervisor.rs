@@ -194,6 +194,7 @@ impl CaptureGap {
 
 /// Something the layer above needs to know, and usually the user too.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HealthEvent {
     /// A running capture worker ended with a diagnostic.
     CaptureWorkerStopped {
@@ -475,8 +476,6 @@ pub struct SupervisorConfig {
     /// attempts retain this floor even after sustained health resets the budget.
     /// Fixed-endpoint route changes wait out this interval before reopening.
     pub min_rebuild_interval: Duration,
-    /// Whether this system mix must reopen to follow the default endpoint.
-    pub endpoint_bound_system_mix: bool,
     /// Whether a device change forces a full rebuild.
     ///
     /// **This is a genuine open question and the default is a deliberate
@@ -514,7 +513,6 @@ impl Default for SupervisorConfig {
                 DeviceChangeKind::DidWake,
             ]),
             min_rebuild_interval: Duration::from_secs(15),
-            endpoint_bound_system_mix: false,
             rebuild_on_device_change: true,
         }
     }
@@ -526,7 +524,6 @@ impl SupervisorConfig {
     pub fn system_mix(caps: &crate::PlatformCaps) -> Self {
         Self {
             watchdog: WatchdogConfig::for_caps(caps),
-            endpoint_bound_system_mix: caps.endpoint_bound_system_mix,
             ..Self::default()
         }
     }
@@ -558,7 +555,7 @@ struct FaultObservingSink {
 }
 impl FrameSink for FaultObservingSink {
     fn is_cancelled(&self) -> bool {
-        !self.active.load(Ordering::Acquire) || self.stop.requested_at().is_some()
+        !self.active.load(Ordering::Acquire) || self.stop.is_requested()
     }
 
     fn accepts_missing_audio(&self) -> bool {
@@ -676,6 +673,7 @@ pub struct CaptureSupervisor {
     signal: Arc<DeviceChangeSignal>,
     debounce: Debounce,
     pending_changes: DeviceChanges,
+    endpoint_bound_system_mix: bool,
     reconciles_endpoint: bool,
     desired_endpoint: Option<DeviceId>,
     state: State,
@@ -743,6 +741,7 @@ impl CaptureSupervisor {
             signal: DeviceChangeSignal::new(),
             debounce,
             pending_changes: DeviceChanges::empty(),
+            endpoint_bound_system_mix: false,
             reconciles_endpoint: false,
             desired_endpoint: None,
             state: State::Idle,
@@ -763,6 +762,13 @@ impl CaptureSupervisor {
         }
     }
 
+    /// Supply the endpoint policy before opening a platform-bound mix.
+    #[must_use]
+    pub fn with_endpoint_binding(mut self, caps: &crate::PlatformCaps) -> Self {
+        self.endpoint_bound_system_mix = caps.endpoint_bound_system_mix;
+        self
+    }
+
     /// Attach the recording owner's Stop boundary before starting this leg.
     pub fn set_stop(&mut self, stop: CaptureStop) {
         self.stop = stop;
@@ -771,6 +777,12 @@ impl CaptureSupervisor {
     /// The recording's original Stop instant, even during native setup.
     pub fn stop_requested_at(&self) -> Option<u64> {
         self.stop.requested_at()
+    }
+
+    /// Whether Stop has claimed the capture boundary.
+    #[must_use]
+    pub fn stop_requested(&self) -> bool {
+        self.stop.is_requested()
     }
 
     /// Whether an accepted callback can still publish to this recording.
@@ -811,11 +823,11 @@ impl CaptureSupervisor {
     }
 
     fn open_started(&mut self) -> Result<(Box<dyn AudioTap>, StreamFormat), TapError> {
-        if self.stop_requested_at().is_some() {
+        if self.stop_requested() {
             return Err(TapError::platform("capture start cancelled"));
         }
         let mut tap = (self.open)().inspect_err(|error| self.remember_cleanup(error))?;
-        if self.stop_requested_at().is_some() {
+        if self.stop_requested() {
             return Err(TapError::platform("capture start cancelled"));
         }
         match self.start_observed(&mut *tap) {
@@ -887,13 +899,13 @@ impl CaptureSupervisor {
     /// Whether replacement gaps close on the first packet's host stamp.
     #[must_use]
     pub fn uses_endpoint_timeline(&self) -> bool {
-        self.config.endpoint_bound_system_mix || self.reconciles_endpoint
+        self.endpoint_bound_system_mix || self.reconciles_endpoint
     }
 
     /// The session clock for a native endpoint track, including after Stop.
     #[must_use]
     pub fn endpoint_time(&self) -> Option<u64> {
-        self.reconciles_endpoint.then(|| self.clock.now_ns())
+        self.uses_endpoint_timeline().then(|| self.clock.now_ns())
     }
 
     /// The mailbox a platform listener raises into.
@@ -1163,7 +1175,7 @@ impl CaptureSupervisor {
     /// is rendering output, and is consulted only when it is needed.
     pub fn poll(&mut self, activity: TapActivity, probe: &impl OutputProbe) -> PollOutcome {
         let now = self.clock.now_ns();
-        if matches!(self.state, State::Idle) || self.stop_requested_at().is_some() {
+        if matches!(self.state, State::Idle) || self.stop_requested() {
             return PollOutcome::Stopped;
         }
         self.update_cleanup();
@@ -1366,7 +1378,7 @@ impl CaptureSupervisor {
         } else if !(too_soon
             && self.config.rebuild_on_device_change
             && !paused
-            && self.config.endpoint_bound_system_mix
+            && self.endpoint_bound_system_mix
             && (self
                 .pending_changes
                 .contains(DeviceChangeKind::DefaultOutput)
@@ -1602,7 +1614,7 @@ impl CaptureSupervisor {
 
         let (tap, format) = match started {
             Ok(pair) => pair,
-            Err(_) if self.stop_requested_at().is_some() => {
+            Err(_) if self.stop_requested() => {
                 self.state = State::Recovering(recovery);
                 return PollOutcome::Stopped;
             }

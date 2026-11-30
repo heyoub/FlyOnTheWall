@@ -1402,9 +1402,10 @@ fn stop_live(live: &mut Live) -> RecordingStatus {
     let ended_at_ms = *live.stopped_at_ms.get_or_insert(now_ms());
     // Trip and return. The task clears the slot once the meeting is on
     // disk; until then status reads `finishing`.
-    live.ready.signal_capture_stopped(ended_at_ms);
-    live.capture_health.close();
     live.stop.stop();
+    live.ready
+        .signal_capture_stopped(live.ready.capture_stop_wall_ms(&live.stop, ended_at_ms));
+    live.capture_health.close();
     let started_at_ms = live
         .ready
         .capture_started_at_ms()

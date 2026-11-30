@@ -56,7 +56,7 @@ pub enum CaptureSource {
 }
 
 /// What has been observed about this source's audio delivery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureDelivery {
     /// Startup has not yet demonstrated sustained audio delivery.
@@ -74,11 +74,12 @@ pub enum CaptureDelivery {
     /// The recording has stopped.
     Stopped,
     /// This source could not be opened.
+    #[default]
     Unavailable,
 }
 
 /// Content-free health of one source; no native error text or device identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceCaptureStatus {
     /// Delivery state.
     pub state: CaptureDelivery,
