@@ -46,7 +46,7 @@
 //! source of truth until something else provably is.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -404,9 +404,39 @@ pub struct SttRecord {
     pub audio_byte_offset: u64,
 }
 
+/// Default time to drain both tracks after the pump observes Stop.
+pub const CAPTURE_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The wall and monotonic representations of the same capture start.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureEpoch {
+    /// Capture-domain nanoseconds used by native packet stamps.
+    pub host_ns: u64,
+    /// The same origin expressed as UNIX epoch milliseconds.
+    pub wall_ms: u64,
+}
+impl CaptureEpoch {
+    /// Pair a wall-clock read with a monotonic read before starting capture.
+    pub fn sample(host_ns: impl FnOnce() -> u64) -> Self {
+        let wall_ms = now_ms();
+        Self {
+            host_ns: host_ns(),
+            wall_ms,
+        }
+    }
+}
+
 /// A live session being written to disk.
 #[derive(Debug)]
 pub struct SessionWal {
+    samples_written: [u64; 2],
+    capture_end: Option<(u64, u64)>,
+    capture_horizon: Option<(u64, u64)>,
+    compact_capture_gaps: bool,
+    recovery_pcm: [Option<BufWriter<File>>; 2],
+    capture_storage_warnings: Vec<String>,
+    #[cfg(windows)]
+    sparse: [bool; 2],
     dir: PathBuf,
     manifest: Manifest,
     system: BufWriter<File>,
@@ -502,6 +532,16 @@ impl SessionWal {
         system: TrackFormat,
         mic: Option<TrackFormat>,
     ) -> std::io::Result<Self> {
+        Self::create_with_epoch(root, system, mic, None)
+    }
+
+    /// Create the files once the formats are known using the original epoch.
+    pub fn create_with_epoch(
+        root: impl AsRef<Path>,
+        system: TrackFormat,
+        mic: Option<TrackFormat>,
+        epoch: Option<CaptureEpoch>,
+    ) -> std::io::Result<Self> {
         let (id, dir) = reserve_session_dir(root.as_ref(), session_id)?;
         let capture_owner = crate::capture_clock::CaptureOwner::create(&dir)?;
 
@@ -509,8 +549,8 @@ impl SessionWal {
             id,
             sample_rate_hz: system.sample_rate_hz,
             channels: system.channels,
-            started_at_ms: now_ms(),
-            host_epoch_ns: 0,
+            started_at_ms: epoch.map_or_else(now_ms, |epoch| epoch.wall_ms),
+            host_epoch_ns: epoch.map_or(0, |epoch| epoch.host_ns),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             // 2 adds `encoded`; 3 adds `claim` and `promoted`; 4 adds
             // `system_format` and `mic_format`. Every one of those fields is
@@ -528,6 +568,7 @@ impl SessionWal {
         };
 
         let mut wal = Self {
+            samples_written: [0; 2],
             system: BufWriter::new(create(&dir.join("system.pcm"))?),
             mic: BufWriter::new(create(&dir.join("mic.pcm"))?),
             stt: BufWriter::new(create(&dir.join("stt.jsonl"))?),
@@ -536,6 +577,13 @@ impl SessionWal {
             last_sync: Instant::now(),
             capture_owner,
             capture_checkpoint: None,
+            capture_end: None,
+            capture_horizon: epoch.map(|epoch| (epoch.host_ns, epoch.host_ns)),
+            compact_capture_gaps: false,
+            recovery_pcm: [None, None],
+            capture_storage_warnings: Vec::new(),
+            #[cfg(windows)]
+            sparse: [false; 2],
         };
         // Write the manifest immediately: a session that crashes one second in
         // must still be identifiable as a session.
@@ -558,14 +606,347 @@ impl SessionWal {
 
     /// Append system-audio samples.
     pub fn write_system(&mut self, pcm: &[f32]) -> std::io::Result<()> {
-        write_pcm(&mut self.system, pcm)?;
-        self.maybe_sync()
+        self.write_capture_pcm(crate::replay::ReplaySource::System, pcm)
     }
 
     /// Append microphone samples.
     pub fn write_mic(&mut self, pcm: &[f32]) -> std::io::Result<()> {
-        write_pcm(&mut self.mic, pcm)?;
+        self.write_capture_pcm(crate::replay::ReplaySource::Mic, pcm)
+    }
+
+    fn write_capture_pcm(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        pcm: &[f32],
+    ) -> std::io::Result<()> {
+        if pcm.is_empty() {
+            return self.maybe_sync();
+        }
+        let index = track_index(source);
+        let count = pcm.len() as u64;
+        let end = self.samples_written[index]
+            .checked_add(count)
+            .ok_or_else(|| std::io::Error::other("track sample count overflow"))?;
+        if let Some(recovery) = self.recovery_pcm[index].as_mut() {
+            recovery.write_all(&self.samples_written[index].to_le_bytes())?;
+            recovery.write_all(&count.to_le_bytes())?;
+            write_pcm(recovery, pcm)?;
+        } else {
+            write_pcm(self.track_writer(source), pcm)?;
+        }
+        self.samples_written[index] = end;
         self.maybe_sync()
+    }
+
+    fn track_writer(&mut self, source: crate::replay::ReplaySource) -> &mut BufWriter<File> {
+        match source {
+            crate::replay::ReplaySource::System => &mut self.system,
+            crate::replay::ReplaySource::Mic => &mut self.mic,
+        }
+    }
+
+    /// Reasons a track tail was saved separately after a gap extension failed.
+    pub fn capture_storage_warnings(&self) -> &[String] {
+        &self.capture_storage_warnings
+    }
+
+    fn retain_capture_tail(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        error: &std::io::Error,
+    ) -> std::io::Result<()> {
+        let index = track_index(source);
+        let name = RECOVERY_PCM[index];
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(self.dir.join(name))?;
+        self.recovery_pcm[index] = Some(BufWriter::new(file));
+        self.capture_storage_warnings.push(format!(
+            "could not extend {} across a capture gap ({error}); accepted audio is retained in {name}",
+            LEGS[index].0
+        ));
+        Ok(())
+    }
+
+    /// Logical archive cursor for the track, including buffered writes.
+    pub fn track_samples(&self, source: crate::replay::ReplaySource) -> u64 {
+        self.samples_written[track_index(source)]
+    }
+
+    /// Live output must stay behind a host-clock sample taken before testing Stop.
+    pub fn set_capture_horizon(&mut self, epoch: u64, now: u64) {
+        self.capture_horizon = Some((epoch, now));
+    }
+
+    /// Limit live reads before consuming (and potentially resampling) PCM.
+    /// After Stop, read queued audio and use the output boundary to clip it.
+    pub fn capture_input_budget(
+        &self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        converter: &fotw_dsp::archive::CaptureArchive,
+    ) -> usize {
+        let remaining = self.live_capture_samples(source, format);
+        if remaining == 0 {
+            return 0;
+        }
+        if remaining == u64::MAX {
+            return usize::MAX;
+        }
+        let frames = remaining / u64::from(format.channels);
+        usize::try_from(converter.input_budget(frames)).unwrap_or(usize::MAX)
+    }
+
+    /// Available archive samples, excluding the future while recording.
+    pub fn live_capture_samples(
+        &self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+    ) -> u64 {
+        self.capture_horizon
+            .filter(|_| self.capture_end.is_none())
+            .map_or(u64::MAX, |(epoch, now)| {
+                self.samples_before_host(source, format, epoch, now).1
+            })
+    }
+
+    /// Once the drain budget expires, process PCM without materializing gaps.
+    pub fn compact_capture_gaps(&mut self) {
+        self.compact_capture_gaps = true;
+    }
+
+    /// Whether the stopped pump is spending work on PCM only.
+    pub fn compacts_capture_gaps(&self) -> bool {
+        self.compact_capture_gaps
+    }
+
+    /// Elapsed endpoint time known at this pump turn, before or after Stop.
+    pub fn capture_clock_ms(&self) -> Option<u64> {
+        let (epoch, now) = self.capture_end.or(self.capture_horizon)?;
+        Some(now.saturating_sub(epoch).div_ceil(1_000_000))
+    }
+
+    /// Elapsed endpoint time frozen at Stop, rounded up to cover the last
+    /// whole sample in the millisecond-resolution recovery checkpoint.
+    pub fn capture_elapsed_ms(&self) -> Option<u64> {
+        let (epoch, stop) = self.capture_end?;
+        Some(stop.saturating_sub(epoch).div_ceil(1_000_000))
+    }
+
+    /// Set the upper bound for the endpoint recording's remaining writes.
+    pub fn freeze_capture_end(&mut self, epoch_ns: u64, stop_ns: u64) {
+        let (epoch_ns, stop_ns) = *self.capture_end.get_or_insert((epoch_ns, stop_ns));
+        let end_ms = stop_ns.saturating_sub(epoch_ns) / 1_000_000;
+        self.manifest.gaps.retain_mut(|gap| {
+            gap.end_ms = gap.end_ms.min(end_ms);
+            gap.start_ms < gap.end_ms
+        });
+    }
+
+    /// Clip a capture observation to the frozen Stop boundary.
+    pub fn cap_capture_host(&self, host_ns: u64) -> u64 {
+        self.capture_end
+            .map_or(host_ns, |(_, end)| host_ns.min(end))
+    }
+
+    /// Funds an already observed gap from the available track interval.
+    pub fn capture_padding(
+        &self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        samples: u64,
+    ) -> u64 {
+        let remaining = self.capture_end.map_or_else(
+            || self.live_capture_samples(source, format),
+            |(epoch, stop)| self.samples_before_host(source, format, epoch, stop).1,
+        );
+        remaining.min(samples)
+    }
+
+    /// PCM still in bounds for this track, including during finalization.
+    pub fn capture_pcm<'a>(
+        &self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        pcm: &'a [f32],
+    ) -> &'a [f32] {
+        let count = self.capture_end.map_or(pcm.len(), |(epoch_ns, stop_ns)| {
+            let (_, remaining) = self.samples_before_host(source, format, epoch_ns, stop_ns);
+            usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(pcm.len())
+        });
+        &pcm[..count]
+    }
+
+    /// The missing prefix before a packet at `end_ns`, measured from the
+    /// archive cursor. Both bounds use the same track clock.
+    pub fn samples_before_host(
+        &self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        epoch_ns: u64,
+        end_ns: u64,
+    ) -> (u64, u64) {
+        let channels = u64::from(format.channels);
+        let rate = u128::from(format.sample_rate_hz);
+        let cursor = self.track_samples(source) / channels;
+        let end = self.capture_end_frame(format, epoch_ns, end_ns);
+        let start_ns = epoch_ns.saturating_add((u128::from(cursor) * 1_000_000_000 / rate) as u64);
+        (
+            start_ns,
+            end.saturating_sub(cursor).saturating_mul(channels),
+        )
+    }
+
+    fn capture_end_frame(&self, format: TrackFormat, epoch_ns: u64, end_ns: u64) -> u64 {
+        let ns = u128::from(self.cap_capture_host(end_ns).saturating_sub(epoch_ns));
+        let frames = (ns * u128::from(format.sample_rate_hz) + 500_000_000) / 1_000_000_000;
+        u64::try_from(frames).unwrap_or(u64::MAX)
+    }
+
+    /// End a track at the stop boundary. A terminal hole is immediately
+    /// readable as zero PCM and needs no per-block processing on the pump.
+    pub fn finish_capture_track(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        epoch_ns: u64,
+        stop_ns: u64,
+    ) -> std::io::Result<u64> {
+        use crate::replay::ReplaySource;
+
+        let (start_ns, samples) = self.samples_before_host(source, format, epoch_ns, stop_ns);
+        let target = self
+            .capture_end_frame(format, epoch_ns, stop_ns)
+            .saturating_mul(u64::from(format.channels));
+        if self.track_samples(source) > target {
+            // A presentation timestamp can lead the host before Stop was
+            // observable. Bring previously written data back to the boundary.
+            let (writer, count) = match source {
+                ReplaySource::System => (&mut self.system, &mut self.samples_written[0]),
+                ReplaySource::Mic => (&mut self.mic, &mut self.samples_written[1]),
+            };
+            writer.flush()?;
+            writer.get_ref().set_len(target.saturating_mul(2))?;
+            *count = target;
+        }
+        if samples == 0 {
+            return Ok(0);
+        }
+        let name = match source {
+            ReplaySource::System => "system",
+            ReplaySource::Mic => "mic",
+        };
+        self.write_silence_tail(source, samples)?;
+        let start_ms = start_ns.saturating_sub(epoch_ns) / 1_000_000;
+        let end_ms = stop_ns.saturating_sub(epoch_ns) / 1_000_000;
+        let covered_end = self
+            .manifest
+            .gaps
+            .iter()
+            .filter(|gap| {
+                gap.reason
+                    .split_once(':')
+                    .is_some_and(|(leg, _)| leg == name)
+            })
+            .filter(|gap| gap.start_ms <= start_ms)
+            .map(|gap| gap.end_ms)
+            .max()
+            .unwrap_or(start_ms);
+        let start_ms = start_ms.max(covered_end);
+        if end_ms > start_ms {
+            self.mark_gap(start_ms, end_ms, format!("{name}:capture-tail"))?;
+        }
+        Ok(samples)
+    }
+
+    /// Append an accounted silence span without writing PCM zeros.
+    /// A later write overwrites from the new logical cursor.
+    pub fn write_sparse_silence(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        samples: u64,
+    ) -> std::io::Result<()> {
+        self.write_silence_tail(source, samples)?;
+        if self.recovery_pcm[track_index(source)].is_none()
+            && let Err(error) = self.track_writer(source).seek(SeekFrom::End(0))
+        {
+            self.retain_capture_tail(source, &error)?;
+        }
+        Ok(())
+    }
+
+    /// Extend a finalized track through already-accounted missing samples.
+    /// Use at the drain deadline, when no later PCM will be appended.
+    pub fn write_silence_tail(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        samples: u64,
+    ) -> std::io::Result<()> {
+        if samples == 0 {
+            return Ok(());
+        }
+        let index = track_index(source);
+        let new_count = self.samples_written[index]
+            .checked_add(samples)
+            .ok_or_else(|| std::io::Error::other("track sample count overflow"))?;
+        if self.recovery_pcm[index].is_none() {
+            let file_len = new_count
+                .checked_mul(2)
+                .ok_or_else(|| std::io::Error::other("track byte count overflow"))?;
+            self.track_writer(source).flush()?;
+            if let Err(error) = self.extend_capture_file(source, file_len) {
+                self.retain_capture_tail(source, &error)?;
+            }
+        }
+        self.samples_written[index] = new_count;
+        Ok(())
+    }
+
+    fn extend_capture_file(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        file_len: u64,
+    ) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            let index = track_index(source);
+            if !self.sparse[index] {
+                set_sparse(self.track_writer(source).get_ref())?;
+                self.sparse[index] = true;
+            }
+        }
+        self.track_writer(source).get_ref().set_len(file_len)
+    }
+
+    /// Record a missing native span at its location in the archived track.
+    pub fn mark_missing_audio(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        converter: &fotw_dsp::archive::CaptureArchive,
+        native_samples: u64,
+    ) -> std::io::Result<(u64, u64)> {
+        let base = self.track_samples(source) / u64::from(format.channels);
+        let (start, end) = converter.pending_span(native_samples);
+        let to_ms = |frame: u64| {
+            (u128::from(base.saturating_add(frame)) * 1_000 / u128::from(format.sample_rate_hz))
+                as u64
+        };
+        let end_ms = self.capture_end.map_or(to_ms(end), |(epoch, stop)| {
+            to_ms(end).min(stop.saturating_sub(epoch) / 1_000_000)
+        });
+        let start_ms = to_ms(start).min(end_ms);
+        if end_ms > start_ms {
+            let reason = match source {
+                crate::replay::ReplaySource::System => "system:capture-packet-gap",
+                crate::replay::ReplaySource::Mic => "mic:capture-packet-gap",
+            };
+            self.mark_gap(start_ms, end_ms, reason)?;
+        }
+        Ok((start_ms, end_ms))
     }
 
     /// Append a finalized STT result.
@@ -591,6 +972,12 @@ impl SessionWal {
         end_ms: u64,
         reason: impl Into<String>,
     ) -> std::io::Result<()> {
+        let end_ms = self.capture_end.map_or(end_ms, |(epoch, stop)| {
+            end_ms.min(stop.saturating_sub(epoch) / 1_000_000)
+        });
+        if start_ms >= end_ms && self.capture_end.is_some() {
+            return Ok(());
+        }
         let reason = reason.into();
         // Incremental missing-audio padding extends one continuous outage,
         // rather than growing the manifest once per pump poll.
@@ -618,6 +1005,10 @@ impl SessionWal {
         self.system.get_ref().sync_data()?;
         self.mic.flush()?;
         self.mic.get_ref().sync_data()?;
+        for recovery in self.recovery_pcm.iter_mut().flatten() {
+            recovery.flush()?;
+            recovery.get_ref().sync_data()?;
+        }
         self.stt.flush()?;
         self.stt.get_ref().sync_data()?;
         self.last_sync = Instant::now();
@@ -643,7 +1034,10 @@ impl SessionWal {
         mut self,
     ) -> std::io::Result<(PathBuf, crate::capture_clock::CaptureOwner)> {
         self.flush()?;
-        self.manifest.ended_at_ms = Some(now_ms());
+        self.manifest.ended_at_ms =
+            Some(self.capture_elapsed_ms().map_or_else(now_ms, |elapsed| {
+                self.manifest.started_at_ms.saturating_add(elapsed)
+            }));
         self.write_manifest()?;
         Ok((self.dir, self.capture_owner))
     }
@@ -768,6 +1162,20 @@ pub fn recover(root: impl AsRef<Path>) -> std::io::Result<Vec<SessionState>> {
 /// writes a separate generation; the manifest atomically selects both tracks.
 pub fn encode_session(dir: impl AsRef<Path>) -> Result<EncodedSession, OpusError> {
     let dir = dir.as_ref();
+    // Promotion may retire the session directory. Preserve a split track
+    // until its recovery records have been merged back into the raw file.
+    for name in RECOVERY_PCM {
+        match std::fs::symlink_metadata(dir.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "capture requires recovery from {name} before encoding"
+                ))
+                .into());
+            }
+        }
+    }
     let _owner = archive_owner(dir)?;
     let mut manifest = read_manifest(dir)?;
 
@@ -1228,6 +1636,40 @@ fn read_jsonl(path: &Path) -> Vec<SttRecord> {
         .collect()
 }
 
+const RECOVERY_PCM: [&str; 2] = ["system.pcm.recovery", "mic.pcm.recovery"];
+
+fn track_index(source: crate::replay::ReplaySource) -> usize {
+    match source {
+        crate::replay::ReplaySource::System => 0,
+        crate::replay::ReplaySource::Mic => 1,
+    }
+}
+
+#[cfg(windows)]
+fn set_sparse(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+    let mut returned = 0;
+    // SAFETY: the file handle is borrowed for this synchronous call. There
+    // are no input or output buffers, and the byte-count pointer is live.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            FSCTL_SET_SPARSE,
+            None,
+            0,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .map_err(|error| std::io::Error::other(error.to_string()))
+}
+
 fn write_pcm(w: &mut BufWriter<File>, pcm: &[f32]) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(pcm.len() * 2);
     for s in pcm {
@@ -1306,5 +1748,104 @@ mod identity_tests {
         let exhausted = reserve_session_dir(&root, || "occupied".into()).unwrap_err();
         assert_eq!(exhausted.kind(), std::io::ErrorKind::AlreadyExists);
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod sparse_drain_tests {
+    use super::*;
+    use crate::replay::ReplaySource;
+
+    #[test]
+    fn review8_failed_extension_keeps_the_packet_at_a_recoverable_offset() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut wal = SessionWal::create(temp.path(), 16_000, 1).unwrap();
+        let dir = wal.dir().to_owned();
+        wal.write_system(&[0.25]).unwrap();
+        // This would require a file beyond the signed file-offset range.
+        let gap = u64::MAX / 4;
+        wal.write_sparse_silence(ReplaySource::System, gap).unwrap();
+        wal.write_system(&[0.75]).unwrap();
+        wal.finalize().unwrap();
+
+        let state = SessionState::read(&dir).unwrap();
+        assert!(state.is_finalized());
+        assert_eq!(
+            std::fs::read(dir.join("system.pcm")).unwrap(),
+            8191i16.to_le_bytes()
+        );
+        let tail = std::fs::read(dir.join("system.pcm.recovery")).unwrap();
+        assert_eq!(tail.len(), 18);
+        assert_eq!(&tail[..8], &(gap + 1).to_le_bytes());
+        assert_eq!(&tail[8..16], &1u64.to_le_bytes());
+        assert_eq!(&tail[16..], &24575i16.to_le_bytes());
+        let error = encode_session(&dir).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires recovery from system.pcm.recovery")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review8_native_sparse_capture_allocates_only_pcm_ranges() {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE;
+        use windows::Win32::System::IO::DeviceIoControl;
+        use windows::Win32::System::Ioctl::{
+            FILE_ALLOCATED_RANGE_BUFFER, FSCTL_QUERY_ALLOCATED_RANGES,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut wal = SessionWal::create(temp.path(), 16_000, 1).unwrap();
+        let dir = wal.dir().to_owned();
+        wal.write_system(&[0.25]).unwrap();
+        let gap: u64 = 16 * 1024 * 1024;
+        wal.write_sparse_silence(ReplaySource::System, gap).unwrap();
+        wal.write_system(&[0.75]).unwrap();
+        wal.finalize().unwrap();
+        let mut file = File::open(dir.join("system.pcm")).unwrap();
+        let meta = file.metadata().unwrap();
+        assert_ne!(meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE.0, 0);
+        assert_eq!(meta.len(), (gap + 2) * 2);
+        file.seek(SeekFrom::Start(gap)).unwrap();
+        let mut silence = [1; 16];
+        file.read_exact(&mut silence).unwrap();
+        assert_eq!(silence, [0; 16]);
+        file.seek(SeekFrom::Start((gap + 1) * 2)).unwrap();
+        let mut pcm = [0; 2];
+        file.read_exact(&mut pcm).unwrap();
+        assert_eq!(pcm, 24575i16.to_le_bytes());
+
+        let query = FILE_ALLOCATED_RANGE_BUFFER {
+            FileOffset: 0,
+            Length: meta.len() as i64,
+        };
+        let mut ranges = [FILE_ALLOCATED_RANGE_BUFFER::default(); 8];
+        let range_size = std::mem::size_of::<FILE_ALLOCATED_RANGE_BUFFER>();
+        let mut returned = 0;
+        // SAFETY: the file handle and both buffers remain valid for this synchronous call.
+        unsafe {
+            DeviceIoControl(
+                HANDLE(file.as_raw_handle()),
+                FSCTL_QUERY_ALLOCATED_RANGES,
+                Some((&raw const query).cast()),
+                range_size as u32,
+                Some(ranges.as_mut_ptr().cast()),
+                std::mem::size_of_val(&ranges) as u32,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .unwrap();
+        let used = returned as usize / range_size;
+        let allocated: i64 = ranges[..used].iter().map(|range| range.Length).sum();
+        assert!(
+            allocated > 0 && allocated < meta.len() as i64 / 4,
+            "{allocated} allocated bytes"
+        );
     }
 }

@@ -50,8 +50,13 @@ impl CaptureTimestamp {
     }
 }
 
-/// Per-buffer conditions, with the WASAPI-compatible bit values from
-/// docs/REQUIREMENTS.md 6.5.
+/// Per-buffer conditions, with the bit values from docs/REQUIREMENTS.md 6.5.
+///
+/// These are the seam's own values, not WASAPI's: `AUDCLNT_BUFFERFLAGS_SILENT`
+/// is `0x2` and `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` is `0x1`, the reverse
+/// of [`SILENT`](Self::SILENT) and [`DISCONTINUITY`](Self::DISCONTINUITY) here
+/// (only `TIMESTAMP_ERROR = 0x4` coincides). A backend maps its native flags;
+/// the Windows one does so in `platform/wasapi_core.rs`.
 ///
 /// Hand-rolled rather than pulled from `bitflags` so the seam keeps a single
 /// third-party dependency; the surface is the subset of the `bitflags` API the
@@ -254,6 +259,20 @@ impl FromIterator<FrameFlags> for FrameFlags {
 /// device's native [`crate::SampleFormat`] is, so no consumer grows a
 /// per-format code path.
 pub trait FrameSink: Send {
+    /// Whether the recording owner has closed admission for this generation.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    /// Whether an unwritten interval can be queued without materializing PCM.
+    fn accepts_missing_audio(&self) -> bool {
+        false
+    }
+
+    /// Queue an unwritten interval of interleaved samples before the next PCM.
+    /// Implementations advertising support must preserve its full length.
+    fn on_missing_audio(&mut self, _samples: u64) {}
+
     /// A buffer of `interleaved_f32.len() / channels` frames arrived.
     fn on_frames(&mut self, interleaved_f32: &[f32], ts: CaptureTimestamp, flags: FrameFlags);
 
@@ -263,6 +282,17 @@ pub trait FrameSink: Send {
 }
 
 impl<T: FrameSink + ?Sized> FrameSink for Box<T> {
+    fn is_cancelled(&self) -> bool {
+        (**self).is_cancelled()
+    }
+
+    fn accepts_missing_audio(&self) -> bool {
+        (**self).accepts_missing_audio()
+    }
+
+    fn on_missing_audio(&mut self, samples: u64) {
+        (**self).on_missing_audio(samples);
+    }
     fn on_frames(&mut self, interleaved_f32: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
         (**self).on_frames(interleaved_f32, ts, flags);
     }

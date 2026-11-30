@@ -89,6 +89,12 @@ fn details(status: &RecordingStatus) -> String {
     let mut parts = Vec::new();
     if let Some(health) = status.capture_health {
         for (name, source) in [("System audio", health.system), ("Microphone", health.mic)] {
+            if let Some(ms) = source.latest_missing_ms {
+                parts.push(format!(
+                    "{name}: {:.3} s missing in last gap",
+                    ms as f64 / 1_000.0
+                ));
+            }
             let state = match source.state {
                 CaptureDelivery::Healthy => continue,
                 CaptureDelivery::Confirming => "confirming delivery",
@@ -99,7 +105,14 @@ fn details(status: &RecordingStatus) -> String {
                 CaptureDelivery::Stopped => "stopped",
                 CaptureDelivery::Unavailable => "unavailable",
             };
-            parts.push(format!("{name}: {state}"));
+            if source.attempts > 0 && source.max_attempts > 0 {
+                parts.push(format!(
+                    "{name}: {state} (attempt {} of {})",
+                    source.attempts, source.max_attempts,
+                ));
+            } else {
+                parts.push(format!("{name}: {state}"));
+            }
         }
     }
     for source in &status.speech_status {

@@ -99,7 +99,10 @@ fn doctor() -> ExitCode {
     println!("  os            : {}", os_version());
     println!(
         "  bundled       : {}",
-        if in_bundle() {
+        if cfg!(windows) {
+            // No app bundle and no per-app audio grant exist on Windows.
+            "not applicable on Windows"
+        } else if in_bundle() {
             "yes"
         } else {
             "NO — see below"
@@ -164,6 +167,18 @@ fn doctor() -> ExitCode {
     println!("  silent buffers: {silent}/{callbacks}");
 
     println!();
+    if callbacks == 0 && cfg!(windows) {
+        println!("  ✗ NO CALLBACKS. The loopback stream delivered nothing. Check that");
+        println!("    an output device is enabled and set as the default under");
+        println!("    Settings > System > Sound, then run this again.");
+        return ExitCode::FAILURE;
+    }
+    if nonzero == 0 && cfg!(windows) {
+        println!("  ✗ CALLBACKS BUT ONLY SILENCE.");
+        println!("    Nothing was playing on the default output. Windows needs no");
+        println!("    permission for system audio: play something and run this again.");
+        return ExitCode::FAILURE;
+    }
     if callbacks == 0 {
         println!("  ✗ NO CALLBACKS. The IOProc never fired. Either the tap was not");
         println!("    registered, or permission was denied — the two are");
@@ -195,6 +210,28 @@ fn in_bundle() -> bool {
         .unwrap_or(false)
 }
 
+/// The Windows version from `ver`, such as `Windows 10.0.26200.7171`.
+#[cfg(windows)]
+fn os_version() -> String {
+    std::process::Command::new("cmd")
+        .args(["/d", "/c", "ver"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|out| windows_version(&out))
+        .unwrap_or_else(|| "Windows (version unknown)".into())
+}
+
+/// `Windows [Version 10.0.26200.7171]` → `Windows 10.0.26200.7171`.
+#[cfg(any(windows, test))]
+fn windows_version(ver: &str) -> Option<String> {
+    let start = ver.find("[Version ")? + "[Version ".len();
+    let number = ver[start..].split(']').next()?.trim();
+    let valid = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    valid.then(|| format!("Windows {number}"))
+}
+
+#[cfg(not(windows))]
 fn os_version() -> String {
     std::process::Command::new("sw_vers")
         .arg("-productVersion")
@@ -203,4 +240,20 @@ fn os_version() -> String {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_version;
+
+    #[test]
+    fn the_windows_version_is_read_from_ver_output() {
+        assert_eq!(
+            windows_version("\r\nWindows [Version 10.0.26200.7171]\r\n").as_deref(),
+            Some("Windows 10.0.26200.7171")
+        );
+        assert_eq!(windows_version("Windows"), None);
+        assert_eq!(windows_version("[Version ]"), None);
+        assert_eq!(windows_version("[Version 10.0; rm -rf]"), None);
+    }
 }

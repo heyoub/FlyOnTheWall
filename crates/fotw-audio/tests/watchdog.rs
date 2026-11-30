@@ -21,7 +21,9 @@ use fotw_audio::testing::{FakeTap, ManualClock, SinkHandle, TapEvent, TapLog};
 use fotw_audio::watchdog::{
     Fault, OutputActivity, OutputProbe, TapActivity, Verdict, Watchdog, WatchdogConfig,
 };
-use fotw_audio::{AudioTap, SampleFormat, StreamFormat, TapError, TapId};
+use fotw_audio::{
+    AudioPlatform, AudioTap, DeviceId, FrameSink, SampleFormat, StreamFormat, TapError, TapId,
+};
 
 fn f48() -> StreamFormat {
     StreamFormat::new(48_000, 2, SampleFormat::F32)
@@ -1039,6 +1041,50 @@ fn recovery_is_abandoned_after_the_attempt_ceiling_and_says_so_once() {
     assert!(events.iter().any(HealthEvent::is_user_visible));
 }
 
+#[test]
+fn review3_second_output_switch_waits_out_the_cooldown() -> Result<(), fotw_audio::TapError> {
+    let h = Harness::new();
+    let caps =
+        fotw_audio::AudioPlatform::caps(&fotw_audio::testing::MockPlatform::windows_loopback());
+    let cfg = SupervisorConfig::system_mix(&caps);
+    let mut sup = h.supervisor(cfg.clone()).with_endpoint_binding(&caps);
+    sup.start()?;
+    let signal = sup.signal();
+    let activity = TapActivity::default();
+
+    signal.raise(DeviceChangeKind::DefaultOutput);
+    sup.poll(activity, &OutputActivity::Unknown);
+    h.advance(cfg.device_change_debounce);
+    assert_eq!(
+        sup.poll(activity, &OutputActivity::Unknown),
+        PollOutcome::Rebuilt
+    );
+
+    for _ in 0..2 {
+        h.advance(Duration::from_secs(1));
+        signal.raise(DeviceChangeKind::DefaultOutput);
+        sup.poll(activity, &OutputActivity::Unknown);
+        h.advance(cfg.device_change_debounce);
+        assert_ne!(
+            sup.poll(activity, &OutputActivity::Unknown),
+            PollOutcome::Rebuilt
+        );
+    }
+    assert_eq!(sup.rebuilds(), 1);
+    h.advance(cfg.min_rebuild_interval - 2 * (Duration::from_secs(1) + cfg.device_change_debounce));
+    assert_eq!(
+        sup.poll(activity, &OutputActivity::Unknown),
+        PollOutcome::Rebuilt
+    );
+    h.advance(cfg.min_rebuild_interval);
+    assert_ne!(
+        sup.poll(activity, &OutputActivity::Unknown),
+        PollOutcome::Rebuilt
+    );
+    assert_eq!(sup.rebuilds(), 2);
+    Ok(())
+}
+
 /// Issue #26: AirPods connecting fires several notifications in a burst. They
 /// must produce exactly one rebuild, 300 ms after the burst goes quiet.
 #[test]
@@ -1705,6 +1751,329 @@ fn sustained_health_earns_a_new_budget_before_exhaustion() {
             activity.buffers += 1;
             activity.frames += 4_800;
             sup.poll(activity, &OutputActivity::Active);
+        }
+    }
+}
+
+#[test]
+fn default_microphone_change_survives_the_rebuild_interval() {
+    let h = Harness::new();
+    let mut sup = h
+        .supervisor(SupervisorConfig {
+            watchdog: silent_when_idle_config(),
+            ..SupervisorConfig::default()
+        })
+        .with_endpoint_binding(&fotw_audio::AudioPlatform::caps(
+            &fotw_audio::testing::MockPlatform::windows_loopback(),
+        ));
+    assert!(sup.start().is_ok());
+    for _ in 0..2 {
+        sup.signal().raise(DeviceChangeKind::DefaultInput);
+        sup.poll(TapActivity::default(), &OutputActivity::Unknown);
+        h.advance(Duration::from_millis(500));
+        sup.poll(TapActivity::default(), &OutputActivity::Unknown);
+    }
+    h.advance(Duration::from_secs(15));
+    sup.poll(TapActivity::default(), &OutputActivity::Unknown);
+    assert_eq!(
+        sup.rebuilds(),
+        2,
+        "the second default input is still desired"
+    );
+}
+
+#[test]
+fn a_default_notification_during_reopen_does_not_reopen_that_endpoint_again() {
+    assert_eq!(reopen_with_pending_route(false), 1);
+}
+
+#[test]
+fn a_new_default_after_endpoint_selection_survives_the_reopen() {
+    assert_eq!(reopen_with_pending_route(true), 2);
+}
+
+fn reopen_with_pending_route(change_after_selection: bool) -> u32 {
+    let clock = ManualClock::new();
+    let mailbox = Arc::new(std::sync::Mutex::new(None::<Arc<DeviceChangeSignal>>));
+    let notify = mailbox.clone();
+    let desired = Arc::new(AtomicUsize::new(0));
+    let route = desired.clone();
+    let mut starts = 0;
+    let mut sup = CaptureSupervisor::new(
+        SupervisorConfig {
+            watchdog: silent_when_idle_config(),
+            ..SupervisorConfig::system_mix(
+                &fotw_audio::testing::MockPlatform::windows_loopback().caps(),
+            )
+        },
+        clock.clone(),
+        move || {
+            starts += 1;
+            let tap = EndpointTap::open(TapId::system_default(), route.clone());
+            if starts == 2
+                && let Some(signal) = notify.lock().unwrap().as_ref()
+            {
+                if change_after_selection {
+                    route.store(2, Ordering::Relaxed);
+                }
+                signal.raise(DeviceChangeKind::DefaultOutput);
+            }
+            Ok(Box::new(tap))
+        },
+        || SinkHandle::new().sink(),
+    );
+    *mailbox.lock().unwrap() = Some(sup.signal());
+    assert!(sup.start().is_ok());
+    desired.store(1, Ordering::Relaxed);
+    sup.signal().raise(DeviceChangeKind::DefaultOutput);
+    sup.poll(TapActivity::default(), &OutputActivity::Unknown);
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        sup.poll(TapActivity::default(), &OutputActivity::Unknown),
+        PollOutcome::Rebuilt
+    );
+    sup.poll(TapActivity::default(), &OutputActivity::Unknown);
+    clock.advance(Duration::from_secs(16));
+    sup.poll(TapActivity::default(), &OutputActivity::Unknown);
+    sup.rebuilds()
+}
+
+struct EndpointTap {
+    tap: FakeTap,
+    actual: DeviceId,
+    desired: Arc<AtomicUsize>,
+}
+
+#[test]
+fn endpoint_delivery_confirms_when_packets_arrive_in_batches() {
+    let clock = ManualClock::new();
+    let mut supervisor = CaptureSupervisor::new(
+        SupervisorConfig::default(),
+        clock.clone(),
+        || {
+            Ok(Box::new(EndpointTap::open(
+                TapId::mic("default"),
+                Arc::new(AtomicUsize::new(0)),
+            )))
+        },
+        || SinkHandle::new().sink(),
+    );
+    supervisor.start().unwrap();
+    for poll in 0..=120 {
+        let packets = poll / 2;
+        supervisor.poll(
+            TapActivity::new(packets, 0, packets * 960),
+            &OutputActivity::Unknown,
+        );
+        clock.advance(Duration::from_millis(100));
+    }
+    assert_eq!(
+        supervisor.recovery_status().state,
+        fotw_audio::supervisor::DeliveryState::Healthy
+    );
+}
+
+#[test]
+fn endpoint_reconciliation_does_not_require_a_notification() {
+    let clock = ManualClock::new();
+    let desired = Arc::new(AtomicUsize::new(0));
+    let factory = desired.clone();
+    let mut supervisor = CaptureSupervisor::new(
+        SupervisorConfig {
+            watchdog: silent_when_idle_config(),
+            ..SupervisorConfig::default()
+        },
+        clock.clone(),
+        move || {
+            Ok(Box::new(EndpointTap::open(
+                TapId::system_default(),
+                factory.clone(),
+            )))
+        },
+        || SinkHandle::new().sink(),
+    );
+    supervisor.start().unwrap();
+    desired.store(1, Ordering::Relaxed);
+    for poll in 1..=80 {
+        clock.advance(Duration::from_millis(500));
+        supervisor.poll(
+            TapActivity::new(poll, poll, poll * 480),
+            &OutputActivity::Idle,
+        );
+    }
+    assert_eq!(supervisor.rebuilds(), 1);
+}
+
+#[test]
+fn recording_edge_failed_lookup_retries_a_known_switch_next_poll() {
+    let clock = ManualClock::new();
+    let desired = Arc::new(AtomicUsize::new(0));
+    let factory = desired.clone();
+    let mut supervisor = CaptureSupervisor::new(
+        SupervisorConfig {
+            watchdog: silent_when_idle_config(),
+            ..SupervisorConfig::default()
+        },
+        clock.clone(),
+        move || {
+            Ok(Box::new(EndpointTap::open(
+                TapId::system_default(),
+                factory.clone(),
+            )))
+        },
+        || SinkHandle::new().sink(),
+    );
+    assert!(supervisor.start().is_ok());
+    for next in [1, 2] {
+        desired.store(next, Ordering::Relaxed);
+        supervisor.signal().raise(DeviceChangeKind::DefaultOutput);
+        supervisor.poll(
+            TapActivity::new(next as u64, 0, next as u64 * 480),
+            &OutputActivity::Idle,
+        );
+        clock.advance(Duration::from_millis(500));
+        supervisor.poll(
+            TapActivity::new(next as u64, 0, next as u64 * 480),
+            &OutputActivity::Idle,
+        );
+    }
+    assert_eq!(supervisor.rebuilds(), 1);
+    clock.advance(Duration::from_secs(15));
+    desired.store(usize::MAX, Ordering::Relaxed);
+    supervisor.poll(TapActivity::new(3, 0, 1440), &OutputActivity::Idle);
+    assert_eq!(supervisor.rebuilds(), 1);
+    desired.store(2, Ordering::Relaxed);
+    clock.advance(Duration::from_millis(10));
+    supervisor.poll(TapActivity::new(4, 0, 1920), &OutputActivity::Idle);
+    assert_eq!(supervisor.rebuilds(), 2);
+}
+
+impl EndpointTap {
+    fn open(id: TapId, desired: Arc<AtomicUsize>) -> Self {
+        Self {
+            tap: FakeTap::new(id, f48()),
+            actual: DeviceId::new(desired.load(Ordering::Relaxed).to_string()),
+            desired,
+        }
+    }
+}
+
+impl AudioTap for EndpointTap {
+    fn id(&self) -> &TapId {
+        self.tap.id()
+    }
+    fn format(&self) -> StreamFormat {
+        self.tap.format()
+    }
+    fn format_is_authoritative(&self) -> bool {
+        self.tap.format_is_authoritative()
+    }
+    fn endpoint_id(&self) -> Option<&DeviceId> {
+        Some(&self.actual)
+    }
+    fn resolve_default_endpoint(&self) -> Result<Option<DeviceId>, TapError> {
+        let desired = self.desired.load(Ordering::Relaxed);
+        if desired == usize::MAX {
+            return Err(TapError::platform("transient endpoint lookup failure"));
+        }
+        Ok(Some(DeviceId::new(desired.to_string())))
+    }
+    fn start(&mut self, sink: Box<dyn FrameSink>) -> Result<StreamFormat, TapError> {
+        self.tap.start(sink)
+    }
+    fn stop(&mut self) -> Result<(), TapError> {
+        self.tap.stop()
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(256))]
+    #[test]
+    fn independently_reconciles_each_leg(
+        first in (1..5usize, 1..5usize),
+        changes in (1..5usize, 1..5usize),
+        cooldown_ticks in 0..27u64,
+        change_during_reopen in proptest::bool::ANY,
+        mic_first in proptest::bool::ANY
+    ) {
+        let clock = ManualClock::new();
+        let desired = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let actual = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let kinds = [DeviceChangeKind::DefaultInput, DeviceChangeKind::DefaultOutput];
+        let opening_route = [first.0, first.1];
+        let final_route = [first.0 + changes.0, first.1 + changes.1];
+        let mailbox = std::array::from_fn::<_, 2, _>(|_| {
+            Arc::new(std::sync::Mutex::new(None::<Arc<fotw_audio::device_change::DeviceChangeSignal>>))
+        });
+        let mut supervisors = std::array::from_fn::<_, 2, _>(|index| {
+            let actual = actual[index].clone();
+            let signal = mailbox[index].clone();
+            let opening = opening_route[index];
+            let final_id = final_route[index];
+            let kind = kinds[index];
+            let desired = desired[index].clone();
+            let id = if index == 0 { TapId::mic("default") } else { TapId::system_default() };
+            CaptureSupervisor::new(
+                SupervisorConfig {
+                    id: id.clone(),
+                    watchdog: silent_when_idle_config(),
+                    ..SupervisorConfig::default()
+                },
+                clock.clone(),
+                move || {
+                    let tap = EndpointTap::open(id.clone(), desired.clone());
+                    let selected = desired.load(Ordering::Relaxed);
+                    actual.store(selected, Ordering::Relaxed);
+                    if change_during_reopen
+                        && selected == opening
+                        && let Ok(signal) = signal.lock()
+                        && let Some(signal) = signal.as_ref()
+                    {
+                        // The factory selected its endpoint, but has not
+                        // returned to the supervisor yet.
+                        desired.store(final_id, Ordering::Relaxed);
+                        signal.raise(kind);
+                    }
+                    Ok(Box::new(tap))
+                },
+                || SinkHandle::new().sink(),
+            )
+        });
+        for (supervisor, mailbox) in supervisors.iter_mut().zip(mailbox) {
+            *mailbox.lock().map_err(|_| proptest::test_runner::TestCaseError::fail("watcher fixture lock"))? = Some(supervisor.signal());
+            proptest::prop_assert!(supervisor.start().is_ok());
+        }
+        let order = if mic_first { [0, 1] } else { [1, 0] };
+        let mut ticks = 0;
+        for (next, ticks_before_change) in [(opening_route, 0), (final_route, cooldown_ticks)] {
+            for _ in 0..ticks_before_change {
+                clock.advance(Duration::from_millis(500));
+                ticks += 1;
+                for supervisor in &mut supervisors {
+                    supervisor.poll(TapActivity::new(ticks, ticks, ticks), &OutputActivity::Idle);
+                }
+            }
+            for index in order {
+                if next == opening_route || !change_during_reopen {
+                    desired[index].store(next[index], Ordering::Relaxed);
+                    supervisors[index].signal().raise(kinds[index]);
+                }
+                for supervisor in &mut supervisors {
+                    supervisor.poll(TapActivity::new(ticks, ticks, ticks), &OutputActivity::Idle);
+                }
+            }
+            let end_tick = if next == opening_route { 1 } else { 33 };
+            while ticks < end_tick {
+                clock.advance(Duration::from_millis(500));
+                ticks += 1;
+                for supervisor in &mut supervisors {
+                    supervisor.poll(TapActivity::new(ticks, ticks, ticks), &OutputActivity::Idle);
+                }
+            }
+            for index in 0..2 {
+                proptest::prop_assert_eq!(actual[index].load(Ordering::Relaxed), next[index]);
+                proptest::prop_assert_eq!(supervisors[index].rebuilds(), if next == opening_route { 1 } else { 2 });
+            }
         }
     }
 }

@@ -4157,7 +4157,7 @@ Used by:
 - filetime 0.2.29
 - flate2 1.1.9
 - fnv 1.0.7
-- form_urlencoded 1.2.2
+- form_urlencoded 1.2.3
 - global-hotkey 0.8.0
 - hashbrown 0.17.1
 - httparse 1.10.1
@@ -4189,7 +4189,7 @@ Used by:
 - tungstenite 0.29.0
 - unicase 2.9.0
 - unicode-segmentation 1.13.3
-- url 2.5.8
+- url 2.5.9
 - uuid 1.24.0
 
 ````text
@@ -6297,6 +6297,7 @@ Used by:
 - objc2-app-kit 0.3.2
 - objc2-core-foundation 0.3.2
 - objc2-core-graphics 0.3.2
+- objc2-event-kit 0.3.2
 - objc2-quartz-core 0.3.2
 - pin-project-lite 0.2.17
 - proc-macro2 1.0.107
@@ -7608,6 +7609,8 @@ SOFTWARE.
 Used by:
 
 - byteorder 1.5.0
+- jiff-core 0.1.8
+- jiff 0.2.46
 - memchr 2.8.3
 - walkdir 2.5.0
 

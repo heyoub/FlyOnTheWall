@@ -597,6 +597,7 @@ async fn retry_forwards_source_and_session_and_returns_independent_health() {
                 attempts: 0,
                 max_attempts: 3,
                 retry_in_ms: None,
+                latest_missing_ms: None,
             };
             RecordingStatus::recording(1000, 2000)
                 .with_session_id(Some("fixture / session".into()))

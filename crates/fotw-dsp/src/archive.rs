@@ -27,6 +27,8 @@ pub struct ArchiveConverter {
     pending: Vec<f32>,
     trim_frames: usize,
     input_samples: u64,
+    // Remainder on the nominal rate conversion grid after a sparse gap.
+    input_phase: u32,
     output_frames: u64,
     finished: bool,
 }
@@ -98,6 +100,7 @@ impl ArchiveConverter {
             pending: Vec::new(),
             trim_frames,
             input_samples: 0,
+            input_phase: 0,
             output_frames: 0,
             finished: false,
         })
@@ -140,7 +143,10 @@ impl ArchiveConverter {
     }
     fn target_frames(&self) -> u64 {
         let frames = self.input_samples / u64::from(self.input_channels);
-        ((u128::from(frames) * u128::from(self.output_rate)) / u128::from(self.input_rate)) as u64
+        (self.output_numerator(frames) / u128::from(self.input_rate)) as u64
+    }
+    fn output_numerator(&self, input_frames: u64) -> u128 {
+        u128::from(input_frames) * u128::from(self.output_rate) + u128::from(self.input_phase)
     }
     fn drain(&mut self, finishing: bool, output: &mut Vec<f32>) -> Result<(), ResampleError> {
         let channels = usize::from(self.input_channels);
@@ -213,6 +219,52 @@ pub struct CaptureArchive {
     failure: Option<String>,
 }
 impl CaptureArchive {
+    /// Archive frames before and after the next native span, relative to this
+    /// generation's emitted archive frames. Includes any converter tail.
+    pub fn pending_span(&self, native_samples: u64) -> (u64, u64) {
+        let c = &self.converter;
+        let start = c.target_frames();
+        let frames = c.input_samples.saturating_add(native_samples) / u64::from(c.input_channels);
+        let end = (c.output_numerator(frames) / u128::from(c.input_rate)) as u64;
+        (
+            start.saturating_sub(c.output_frames),
+            end.saturating_sub(c.output_frames),
+        )
+    }
+
+    /// Native input that can be consumed without advancing beyond this many
+    /// archive frames. Includes any PCM already buffered by the converter.
+    pub fn input_budget(&self, output_frames: u64) -> u64 {
+        let c = &self.converter;
+        let upper = (u128::from(c.output_frames) + u128::from(output_frames) + 1)
+            * u128::from(c.input_rate);
+        let frames = (upper - 1 - u128::from(c.input_phase)) / u128::from(c.output_rate);
+        let samples = frames * u128::from(c.input_channels);
+        u64::try_from(samples.saturating_sub(u128::from(c.input_samples))).unwrap_or(u64::MAX)
+    }
+
+    /// Finish any preceding PCM, then skip silent native frames without
+    /// materializing them. Restart the filter at the discontinuity while
+    /// carrying the fractional rate-conversion remainder forward.
+    pub fn skip_silence(&mut self, samples: u64) -> Result<(Vec<f32>, u64), ResampleError> {
+        let c = &self.converter;
+        let before = c.target_frames();
+        let end = c.input_samples.saturating_add(samples) / u64::from(c.input_channels);
+        let numerator = c.output_numerator(end);
+        let rate = u128::from(c.input_rate);
+        let silent = (numerator / rate) as u64 - before;
+        let mut next = ArchiveConverter::new(
+            c.input_rate,
+            c.input_channels,
+            c.output_rate,
+            c.output_channels,
+        )?;
+        next.input_phase = (numerator % rate) as u32;
+        let tail = self.finish();
+        self.converter = next;
+        Ok((tail, silent))
+    }
+
     /// Active native input shape for this converter/tap generation.
     pub fn input_format(&self) -> (u32, u16) {
         (self.converter.input_rate, self.converter.input_channels)
@@ -295,5 +347,46 @@ impl CaptureArchive {
             warnings.push(format!("archive conversion stopped for this capture generation: {error}; some audio is missing"));
         }
         warnings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CaptureArchive;
+
+    #[test]
+    fn recording_edge_live_input_budget_bounds_every_output_block() {
+        for (input_rate, output_rate) in [(44_100, 16_000), (16_000, 44_100), (48_000, 16_000)] {
+            let mut converter = CaptureArchive::new(input_rate, 2, output_rate, 1).unwrap();
+            let mut emitted = 0;
+            for ceiling in (1..5000).step_by(17) {
+                let budget = converter.input_budget(ceiling - emitted);
+                assert_eq!(budget % 2, 0);
+                emitted += converter.process(&mut vec![0.25; budget as usize]).len() as u64;
+                assert!(emitted <= ceiling);
+            }
+            emitted += converter.finish().len() as u64;
+            assert!(emitted <= 5000);
+        }
+    }
+
+    #[test]
+    fn recording_edge_sparse_conversion_keeps_rate_remainder_and_audible_tail() {
+        let mut converter = CaptureArchive::new(44_100, 1, 16_000, 1).unwrap();
+        let mut real = vec![0.25; 1_703];
+        let prefix = converter.process(&mut real);
+        let gap = 44_100 * 125 + 23;
+        let (tail, silence) = converter.skip_silence(gap).unwrap();
+        let mut later = vec![0.75; 1_117];
+        let suffix = converter.process(&mut later);
+        let end = converter.finish();
+        let total = prefix.len() as u64
+            + tail.len() as u64
+            + silence
+            + suffix.len() as u64
+            + end.len() as u64;
+        let expected = (1_703 + gap + 1_117) * 16_000 / 44_100;
+        assert_eq!(total, expected);
+        assert!(suffix.iter().chain(&end).any(|&sample| sample > 0.5));
     }
 }

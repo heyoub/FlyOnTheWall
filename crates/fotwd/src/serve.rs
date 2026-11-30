@@ -764,7 +764,7 @@ async fn serve_until_stopped(
     // for a daemon started from a shell is the terminal. Saying so here is the
     // difference between a user seeing a warning and a user getting a silent
     // recording they only discover afterwards.
-    if !crate::recording::DaemonRecorder::launched_as_app() {
+    if cfg!(not(windows)) && !crate::recording::DaemonRecorder::launched_as_app() {
         println!("  ! Start will record through this terminal's audio grant, not");
         println!("    FlyOnTheWall's. For a real meeting, launch the bundle:");
         println!("      open -a FlyOnTheWall.app --args serve --port <n>");

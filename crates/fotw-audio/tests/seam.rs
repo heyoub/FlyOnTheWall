@@ -290,7 +290,34 @@ fn the_host_platform_advertises_what_this_build_can_do() {
         assert!(err.is_unsupported());
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // WASAPI endpoint loopback: the full default-output mix, with no
+        // consent gate at all (NotApplicable, not Granted), and no scoping.
+        assert!(caps.system_mix);
+        assert!(!caps.needs_consent_for_system);
+        assert_eq!(
+            platform.permission(fotw_audio::Permission::SystemAudio),
+            fotw_audio::PermissionState::NotApplicable
+        );
+        // Process loopback is not implemented, so both scoped requests are
+        // refused rather than widened to the full mix.
+        assert!(!caps.app_scoped);
+        assert!(!caps.exclude_scope);
+        for scope in [
+            SystemScope::Apps(vec![fotw_audio::AppRef::Pid(1)]),
+            SystemScope::AllExcept(vec![fotw_audio::AppRef::Pid(1)]),
+        ] {
+            assert!(
+                platform
+                    .open_system(scope, FormatRequest::any())
+                    .unwrap_err()
+                    .is_unsupported()
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         assert_eq!(caps, PlatformCaps::default());
         assert!(

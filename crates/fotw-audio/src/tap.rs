@@ -58,11 +58,40 @@ pub trait AudioTap: Send {
     /// Whether [`AudioTap::format`] currently reports observed truth.
     fn format_is_authoritative(&self) -> bool;
 
+    /// Endpoint opened by this generation, for taps that follow a default.
+    fn endpoint_id(&self) -> Option<&DeviceId> {
+        None
+    }
+
+    /// Resolve the current default for this tap's role.
+    fn resolve_default_endpoint(&self) -> Result<Option<DeviceId>, TapError> {
+        Ok(None)
+    }
+
+    /// Check asynchronous cleanup without waiting. `None` means this tap
+    /// cannot confirm a previously unconfirmed cleanup.
+    fn poll_cleanup(&mut self) -> Option<bool> {
+        None
+    }
+
     /// Begin delivering frames to `sink`, returning the authoritative format.
     fn start(&mut self, sink: Box<dyn FrameSink>) -> Result<StreamFormat, TapError>;
 
+    /// Whether an unconfirmed worker retains its sink through native teardown.
+    ///
+    /// A caller can put a teardown guard in the sink when this is true.
+    fn owns_sink_through_cleanup(&self) -> bool {
+        false
+    }
+
     /// Stop delivering frames. Idempotent.
     fn stop(&mut self) -> Result<(), TapError>;
+
+    /// Begin stopping a failed generation. Backends with deferred cleanup
+    /// can return pending ownership immediately and expose it via `poll_cleanup`.
+    fn request_stop(&mut self) -> Result<(), TapError> {
+        self.stop()
+    }
 
     /// Report positive Stop evidence before potentially slow resource cleanup.
     /// This is not a release acknowledgement; wait for the result as well.
@@ -153,6 +182,16 @@ pub trait AudioPlatform: Send + Sync {
     ) -> Result<Box<dyn DeviceWatch>, TapError> {
         let _ = signal;
         Ok(Box::new(()))
+    }
+
+    /// Install device notifications for one capture leg. Backends whose route
+    /// changes affect both legs can use the shared watcher.
+    fn watch_devices_for(
+        &self,
+        _tap: &TapId,
+        signal: Arc<DeviceChangeSignal>,
+    ) -> Result<Box<dyn DeviceWatch>, TapError> {
+        self.watch_devices(signal)
     }
 
     /// Whether anything on this machine is currently rendering output audio.
