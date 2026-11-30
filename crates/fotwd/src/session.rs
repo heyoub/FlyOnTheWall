@@ -5422,6 +5422,9 @@ mod pump_drain_tests {
 }
 
 #[cfg(test)]
+mod recovery_hang_tests;
+
+#[cfg(test)]
 mod supervised_recovery_tests {
     //! The daemon's live tap recovery — the bug this change exists to close.
     //!
