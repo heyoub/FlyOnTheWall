@@ -1901,6 +1901,50 @@ fn endpoint_reconciliation_does_not_require_a_notification() {
     assert_eq!(supervisor.rebuilds(), 1);
 }
 
+#[test]
+fn recording_edge_failed_lookup_retries_a_known_switch_next_poll() {
+    let clock = ManualClock::new();
+    let desired = Arc::new(AtomicUsize::new(0));
+    let factory = desired.clone();
+    let mut supervisor = CaptureSupervisor::new(
+        SupervisorConfig {
+            watchdog: silent_when_idle_config(),
+            ..SupervisorConfig::default()
+        },
+        clock.clone(),
+        move || {
+            Ok(Box::new(EndpointTap::open(
+                TapId::system_default(),
+                factory.clone(),
+            )))
+        },
+        || SinkHandle::new().sink(),
+    );
+    assert!(supervisor.start().is_ok());
+    for next in [1, 2] {
+        desired.store(next, Ordering::Relaxed);
+        supervisor.signal().raise(DeviceChangeKind::DefaultOutput);
+        supervisor.poll(
+            TapActivity::new(next as u64, 0, next as u64 * 480),
+            &OutputActivity::Idle,
+        );
+        clock.advance(Duration::from_millis(500));
+        supervisor.poll(
+            TapActivity::new(next as u64, 0, next as u64 * 480),
+            &OutputActivity::Idle,
+        );
+    }
+    assert_eq!(supervisor.rebuilds(), 1);
+    clock.advance(Duration::from_secs(15));
+    desired.store(usize::MAX, Ordering::Relaxed);
+    supervisor.poll(TapActivity::new(3, 0, 1440), &OutputActivity::Idle);
+    assert_eq!(supervisor.rebuilds(), 1);
+    desired.store(2, Ordering::Relaxed);
+    clock.advance(Duration::from_millis(10));
+    supervisor.poll(TapActivity::new(4, 0, 1920), &OutputActivity::Idle);
+    assert_eq!(supervisor.rebuilds(), 2);
+}
+
 impl EndpointTap {
     fn open(id: TapId, desired: Arc<AtomicUsize>) -> Self {
         Self {
@@ -1925,9 +1969,11 @@ impl AudioTap for EndpointTap {
         Some(&self.actual)
     }
     fn resolve_default_endpoint(&self) -> Result<Option<DeviceId>, TapError> {
-        Ok(Some(DeviceId::new(
-            self.desired.load(Ordering::Relaxed).to_string(),
-        )))
+        let desired = self.desired.load(Ordering::Relaxed);
+        if desired == usize::MAX {
+            return Err(TapError::platform("transient endpoint lookup failure"));
+        }
+        Ok(Some(DeviceId::new(desired.to_string())))
     }
     fn start(&mut self, sink: Box<dyn FrameSink>) -> Result<StreamFormat, TapError> {
         self.tap.start(sink)
@@ -1944,14 +1990,24 @@ proptest::proptest! {
         first in (1..5usize, 1..5usize),
         changes in (1..5usize, 1..5usize),
         cooldown_ticks in 0..27u64,
+        change_during_reopen in proptest::bool::ANY,
         mic_first in proptest::bool::ANY
     ) {
         let clock = ManualClock::new();
         let desired = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         let actual = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         let kinds = [DeviceChangeKind::DefaultInput, DeviceChangeKind::DefaultOutput];
+        let opening_route = [first.0, first.1];
+        let final_route = [first.0 + changes.0, first.1 + changes.1];
+        let mailbox = std::array::from_fn::<_, 2, _>(|_| {
+            Arc::new(std::sync::Mutex::new(None::<Arc<fotw_audio::device_change::DeviceChangeSignal>>))
+        });
         let mut supervisors = std::array::from_fn::<_, 2, _>(|index| {
             let actual = actual[index].clone();
+            let signal = mailbox[index].clone();
+            let opening = opening_route[index];
+            let final_id = final_route[index];
+            let kind = kinds[index];
             let desired = desired[index].clone();
             let id = if index == 0 { TapId::mic("default") } else { TapId::system_default() };
             CaptureSupervisor::new(
@@ -1963,17 +2019,27 @@ proptest::proptest! {
                 clock.clone(),
                 move || {
                     let tap = EndpointTap::open(id.clone(), desired.clone());
-                    actual.store(desired.load(Ordering::Relaxed), Ordering::Relaxed);
+                    let selected = desired.load(Ordering::Relaxed);
+                    actual.store(selected, Ordering::Relaxed);
+                    if change_during_reopen
+                        && selected == opening
+                        && let Ok(signal) = signal.lock()
+                        && let Some(signal) = signal.as_ref()
+                    {
+                        // The factory selected its endpoint, but has not
+                        // returned to the supervisor yet.
+                        desired.store(final_id, Ordering::Relaxed);
+                        signal.raise(kind);
+                    }
                     Ok(Box::new(tap))
                 },
                 || SinkHandle::new().sink(),
             )
         });
-        for supervisor in &mut supervisors {
+        for (supervisor, mailbox) in supervisors.iter_mut().zip(mailbox) {
+            *mailbox.lock().map_err(|_| proptest::test_runner::TestCaseError::fail("watcher fixture lock"))? = Some(supervisor.signal());
             proptest::prop_assert!(supervisor.start().is_ok());
         }
-        let opening_route = [first.0, first.1];
-        let final_route = [first.0 + changes.0, first.1 + changes.1];
         let order = if mic_first { [0, 1] } else { [1, 0] };
         let mut ticks = 0;
         for (next, ticks_before_change) in [(opening_route, 0), (final_route, cooldown_ticks)] {
@@ -1985,8 +2051,10 @@ proptest::proptest! {
                 }
             }
             for index in order {
-                desired[index].store(next[index], Ordering::Relaxed);
-                supervisors[index].signal().raise(kinds[index]);
+                if next == opening_route || !change_during_reopen {
+                    desired[index].store(next[index], Ordering::Relaxed);
+                    supervisors[index].signal().raise(kinds[index]);
+                }
                 for supervisor in &mut supervisors {
                     supervisor.poll(TapActivity::new(ticks, ticks, ticks), &OutputActivity::Idle);
                 }

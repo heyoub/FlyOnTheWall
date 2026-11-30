@@ -65,6 +65,15 @@ pub struct CaptureObservation {
     pub timing_faults: u64,
 }
 
+/// Evidence available at the head of a capture generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureAnchor {
+    /// The backend supplied a usable host stamp.
+    Qualified(u64),
+    /// PCM arrived with a timestamp error. Place it at the archive cursor.
+    Uncertain,
+}
+
 /// One writer owned by RingProducer. All fields are atomic so even an interrupted
 /// publication has no data race. Sequential consistency makes a matching even
 /// version enclose exactly one publication. Readers make one attempt, never spin.
@@ -82,8 +91,12 @@ impl ClockMailbox {
         if (positioned || observation.sample_count != 0)
             && self.first_host_ns.load(Ordering::Relaxed) == 0
         {
-            self.first_host_ns
-                .store(observation.host_ns.saturating_add(1), Ordering::Release);
+            let encoded = if observation.flags & 0b100 == 0 {
+                observation.host_ns.saturating_add(2)
+            } else {
+                1
+            };
+            self.first_host_ns.store(encoded, Ordering::Release);
         }
         let end = observation.sequence.wrapping_mul(2);
         self.version.store(end.wrapping_sub(1), Ordering::SeqCst);
@@ -383,13 +396,24 @@ impl RingConsumer {
     pub fn capture_observation(&self) -> Option<CaptureObservation> {
         self.clock.read()
     }
-    /// Host stamp at the start of the generation's accounted timeline.
+    /// Evidence at the start of the generation's accounted timeline.
+    /// The consumer must wait for this publication before draining the head.
+    #[must_use]
+    pub fn capture_anchor(&self) -> Option<CaptureAnchor> {
+        match self.clock.first_host_ns.load(Ordering::Acquire) {
+            0 => None,
+            1 => Some(CaptureAnchor::Uncertain),
+            stamp => Some(CaptureAnchor::Qualified(stamp - 2)),
+        }
+    }
+
+    /// Host stamp at the start of the generation when it is qualified.
     #[must_use]
     pub fn first_capture_host_ns(&self) -> Option<u64> {
-        self.clock
-            .first_host_ns
-            .load(Ordering::Acquire)
-            .checked_sub(1)
+        match self.capture_anchor()? {
+            CaptureAnchor::Qualified(host) => Some(host),
+            CaptureAnchor::Uncertain => None,
+        }
     }
 
     /// Whether the drain still contains a queued span of unwritten silence.

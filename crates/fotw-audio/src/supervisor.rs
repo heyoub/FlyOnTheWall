@@ -566,17 +566,30 @@ impl FrameSink for FaultObservingSink {
     }
 
     fn on_missing_audio(&mut self, samples: u64) {
-        if !self.is_cancelled() && self.fault.load(Ordering::Acquire) == NO_CALLBACK_FAULT {
+        let Some(_admitted) = self.stop.admit_callback() else {
+            return;
+        };
+        if self.active.load(Ordering::Acquire)
+            && self.fault.load(Ordering::Acquire) == NO_CALLBACK_FAULT
+        {
             self.inner.on_missing_audio(samples);
         }
     }
     fn on_frames(&mut self, pcm: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
-        if !self.is_cancelled() && self.fault.load(Ordering::Acquire) == NO_CALLBACK_FAULT {
+        let Some(_admitted) = self.stop.admit_callback() else {
+            return;
+        };
+        if self.active.load(Ordering::Acquire)
+            && self.fault.load(Ordering::Acquire) == NO_CALLBACK_FAULT
+        {
             self.inner.on_frames(pcm, ts, flags);
         }
     }
     fn on_silence_gap(&mut self, samples: u64) -> bool {
-        self.is_cancelled()
+        let Some(_admitted) = self.stop.admit_callback() else {
+            return true;
+        };
+        !self.active.load(Ordering::Acquire)
             || self.fault.load(Ordering::Acquire) != NO_CALLBACK_FAULT
             || self.inner.on_silence_gap(samples)
     }
@@ -760,6 +773,12 @@ impl CaptureSupervisor {
         self.stop.requested_at()
     }
 
+    /// Whether an accepted callback can still publish to this recording.
+    #[must_use]
+    pub fn stop_callbacks_pending(&self) -> bool {
+        self.stop.callbacks_pending()
+    }
+
     fn observing_sink(&mut self) -> Box<dyn FrameSink> {
         self.retire_callbacks();
         self.callback_active = Arc::new(AtomicBool::new(true));
@@ -800,14 +819,8 @@ impl CaptureSupervisor {
             return Err(TapError::platform("capture start cancelled"));
         }
         match self.start_observed(&mut *tap) {
-            Ok(_) if self.stop_requested_at().is_some() => {
-                self.retire_callbacks();
-                if let Err(error) = tap.request_stop() {
-                    self.remember_cleanup(&error);
-                }
-                self.retain_cleanup(tap);
-                Err(TapError::platform("capture start cancelled"))
-            }
+            // A successful Start may already have admitted PCM before Stop.
+            // Publish this generation so its recorder can drain that prefix.
             Ok(format) => Ok((tap, format)),
             Err(error) => {
                 self.retain_cleanup(tap);
@@ -1454,17 +1467,25 @@ impl CaptureSupervisor {
 
         let tap = self.tap.as_ref()?;
         let actual = tap.endpoint_id()?;
-        self.next_endpoint_check_ns = now.saturating_add(ENDPOINT_CHECK_NS);
-        self.desired_endpoint = match tap.resolve_default_endpoint() {
-            Ok(Some(desired)) if &desired != actual => Some(desired),
-            Ok(Some(_)) => {
-                self.pending_changes = DeviceChanges::empty();
-                None
+        match tap.resolve_default_endpoint() {
+            Ok(Some(desired)) => {
+                self.next_endpoint_check_ns = now.saturating_add(ENDPOINT_CHECK_NS);
+                if &desired == actual {
+                    self.pending_changes = DeviceChanges::empty();
+                    self.desired_endpoint = None;
+                } else {
+                    self.desired_endpoint = Some(desired);
+                }
             }
-            // Unknown default. Keep the notification context and wait for
-            // another notification or the next periodic comparison.
-            _ => None,
-        };
+            _ => {
+                // Preserve any known mismatch. The next eligible poll
+                // checks it again before spending an attempt.
+                if self.desired_endpoint.is_none() {
+                    self.next_endpoint_check_ns = now.saturating_add(ENDPOINT_CHECK_NS);
+                }
+                return None;
+            }
+        }
         if ready && self.desired_endpoint.is_some() {
             self.events.push(HealthEvent::DeviceChanged {
                 tap: self.config.id.clone(),

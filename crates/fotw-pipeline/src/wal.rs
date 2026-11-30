@@ -404,10 +404,14 @@ pub struct SttRecord {
     pub audio_byte_offset: u64,
 }
 
+/// Default time to drain both tracks after the pump observes Stop.
+pub const CAPTURE_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A live session being written to disk.
 #[derive(Debug)]
 pub struct SessionWal {
     samples_written: [u64; 2],
+    capture_end: Option<(u64, u64)>,
     dir: PathBuf,
     manifest: Manifest,
     system: BufWriter<File>,
@@ -538,6 +542,7 @@ impl SessionWal {
             last_sync: Instant::now(),
             capture_owner,
             capture_checkpoint: None,
+            capture_end: None,
         };
         // Write the manifest immediately: a session that crashes one second in
         // must still be identifiable as a session.
@@ -580,6 +585,38 @@ impl SessionWal {
         }
     }
 
+    /// Set the upper bound for the endpoint recording's remaining writes.
+    pub fn freeze_capture_end(&mut self, epoch_ns: u64, stop_ns: u64) {
+        let (epoch_ns, stop_ns) = *self.capture_end.get_or_insert((epoch_ns, stop_ns));
+        let end_ms = stop_ns.saturating_sub(epoch_ns) / 1_000_000;
+        self.manifest.gaps.retain_mut(|gap| {
+            gap.end_ms = gap.end_ms.min(end_ms);
+            gap.start_ms < gap.end_ms
+        });
+    }
+
+    /// Clip a capture observation to the frozen Stop boundary.
+    pub fn cap_capture_host(&self, host_ns: u64) -> u64 {
+        self.capture_end
+            .map_or(host_ns, |(_, end)| host_ns.min(end))
+    }
+
+    /// PCM still in bounds for this track, including during finalization.
+    pub fn capture_pcm<'a>(
+        &self,
+        source: crate::replay::ReplaySource,
+        format: TrackFormat,
+        pcm: &'a [f32],
+    ) -> &'a [f32] {
+        let count = self.capture_end.map_or(pcm.len(), |(epoch_ns, stop_ns)| {
+            let (_, remaining) = self.samples_before_host(source, format, epoch_ns, stop_ns);
+            usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(pcm.len())
+        });
+        &pcm[..count]
+    }
+
     /// The missing prefix before a packet at `end_ns`, measured from the
     /// archive cursor. Both bounds use the same track clock.
     pub fn samples_before_host(
@@ -592,13 +629,18 @@ impl SessionWal {
         let channels = u64::from(format.channels);
         let rate = u128::from(format.sample_rate_hz);
         let cursor = self.track_samples(source) / channels;
-        let elapsed = u128::from(end_ns.saturating_sub(epoch_ns));
-        let end = ((elapsed * rate + 500_000_000) / 1_000_000_000) as u64;
+        let end = self.capture_end_frame(format, epoch_ns, end_ns);
         let start_ns = epoch_ns.saturating_add((u128::from(cursor) * 1_000_000_000 / rate) as u64);
         (
             start_ns,
             end.saturating_sub(cursor).saturating_mul(channels),
         )
+    }
+
+    fn capture_end_frame(&self, format: TrackFormat, epoch_ns: u64, end_ns: u64) -> u64 {
+        let ns = u128::from(self.cap_capture_host(end_ns).saturating_sub(epoch_ns));
+        let frames = (ns * u128::from(format.sample_rate_hz) + 500_000_000) / 1_000_000_000;
+        u64::try_from(frames).unwrap_or(u64::MAX)
     }
 
     /// End a track at the stop boundary. A terminal hole is immediately
@@ -613,6 +655,20 @@ impl SessionWal {
         use crate::replay::ReplaySource;
 
         let (start_ns, samples) = self.samples_before_host(source, format, epoch_ns, stop_ns);
+        let target = self
+            .capture_end_frame(format, epoch_ns, stop_ns)
+            .saturating_mul(u64::from(format.channels));
+        if self.track_samples(source) > target {
+            // A presentation timestamp can lead the host before Stop was
+            // observable. Bring previously written data back to the boundary.
+            let (writer, count) = match source {
+                ReplaySource::System => (&mut self.system, &mut self.samples_written[0]),
+                ReplaySource::Mic => (&mut self.mic, &mut self.samples_written[1]),
+            };
+            writer.flush()?;
+            writer.get_ref().set_len(target.saturating_mul(2))?;
+            *count = target;
+        }
         if samples == 0 {
             return Ok(0);
         }
@@ -685,7 +741,10 @@ impl SessionWal {
             (u128::from(base.saturating_add(frame)) * 1_000 / u128::from(format.sample_rate_hz))
                 as u64
         };
-        let (start_ms, end_ms) = (to_ms(start), to_ms(end));
+        let end_ms = self.capture_end.map_or(to_ms(end), |(epoch, stop)| {
+            to_ms(end).min(stop.saturating_sub(epoch) / 1_000_000)
+        });
+        let start_ms = to_ms(start).min(end_ms);
         if end_ms > start_ms {
             let reason = match source {
                 crate::replay::ReplaySource::System => "system:capture-packet-gap",
@@ -719,6 +778,12 @@ impl SessionWal {
         end_ms: u64,
         reason: impl Into<String>,
     ) -> std::io::Result<()> {
+        let end_ms = self.capture_end.map_or(end_ms, |(epoch, stop)| {
+            end_ms.min(stop.saturating_sub(epoch) / 1_000_000)
+        });
+        if start_ms >= end_ms && self.capture_end.is_some() {
+            return Ok(());
+        }
         let reason = reason.into();
         // Incremental missing-audio padding extends one continuous outage,
         // rather than growing the manifest once per pump poll.

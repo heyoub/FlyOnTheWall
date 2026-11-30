@@ -37,7 +37,7 @@ use fotw_audio::{
     PlatformProbe, StreamFormat, SystemScope, TapError, TapId,
 };
 use fotw_pipeline::resample::{CaptureArchive, Downmixer};
-use fotw_pipeline::ring::{AudioRing, RingConsumer, RingProducer};
+use fotw_pipeline::ring::{AudioRing, CaptureAnchor, RingConsumer, RingProducer};
 use fotw_pipeline::wal::{SessionWal, SttRecord, TrackFormat};
 use fotw_stt::deepgram::DeepgramConfig;
 use fotw_stt::{
@@ -92,7 +92,7 @@ pub const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
 /// A ring holds ten seconds of audio and the pump empties it in milliseconds,
 /// so this is not a budget the ordinary path spends: it is the point at which
 /// the session stops waiting for a tap that never really stopped.
-pub const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+pub const DRAIN_DEADLINE: Duration = fotw_pipeline::wal::CAPTURE_DRAIN_DEADLINE;
 
 /// How long the session then waits for the pump's counts (#85).
 ///
@@ -699,13 +699,15 @@ fn poll_supervisor(
     // evidence about the *system* mixdown and says nothing about an input
     // device, so `Unknown` disables the silence rule for it and leaves
     // starvation — the real mic failure — armed. See `fotw::record::supervise`.
-    let _ = match meta.channel {
+    let _outcome = match meta.channel {
         LegChannel::System => meta.supervisor.poll(activity, &PlatformProbe(plat)),
         LegChannel::Mic => meta.supervisor.poll(activity, &OutputActivity::Unknown),
     };
-    if meta.supervisor.stop_requested_at().is_some() {
-        return Ok(());
-    }
+    #[cfg(test)]
+    recording_edges::after_poll(matches!(
+        _outcome,
+        fotw_audio::supervisor::PollOutcome::Rebuilt
+    ));
 
     meta.monitor
         .publish(source, meta.supervisor.recovery_status());
@@ -722,6 +724,9 @@ fn poll_supervisor(
     }
     // Keep a long initial outage durable while recording, rather than leaving
     // it all for Stop. Whole seconds preserve exact sample counts.
+    if meta.supervisor.stop_requested_at().is_some() {
+        return Ok(());
+    }
     if let (Some(until), Some(mut gap)) = (
         meta.startup_padded_until,
         meta.supervisor.pending_startup_gap(),
@@ -781,25 +786,27 @@ fn advance_recovery(
     on_pcm: &mut ArchiveObserver<'_>,
 ) -> Result<bool, String> {
     if meta.awaiting_packet.is_none()
-        && meta.recovery.is_none()
         && meta.recovery_padding == 0
         && meta.supervisor.endpoint_time().is_some()
         && wal.track_samples(meta.channel.source()) == 0
-        && let Some(end_ns) = cons.first_capture_host_ns().filter(|ns| *ns > epoch_ns)
     {
+        // Establish the gate before checking the producer's publication.
+        // A packet racing this turn stays queued until its anchor is handled.
         meta.awaiting_packet = Some(CaptureGap {
             start_ns: epoch_ns,
-            end_ns,
+            end_ns: epoch_ns,
             kind: GapKind::Unwritten,
             reason: fotw_audio::supervisor::GapReason::InitiallyUnavailable,
         });
     }
     if let Some(mut gap) = meta.awaiting_packet {
-        let first_host_ns = cons.first_capture_host_ns();
-        // If Stop wins before the first packet, keep the known portion of the
-        // gap reported by the supervisor.
-        if first_host_ns.is_some() || stopping {
-            gap.end_ns = first_host_ns.unwrap_or(gap.end_ns);
+        let anchor = cons.capture_anchor();
+        if anchor.is_some() || stopping || meta.recovery.is_some() {
+            match anchor {
+                Some(CaptureAnchor::Qualified(host)) => gap.end_ns = wal.cap_capture_host(host),
+                Some(CaptureAnchor::Uncertain) => gap.end_ns = epoch_ns,
+                None => gap.end_ns = wal.cap_capture_host(gap.end_ns),
+            }
             (gap.start_ns, meta.recovery_padding) = wal.samples_before_host(
                 meta.channel.source(),
                 meta.wal_format,
@@ -825,11 +832,14 @@ fn advance_recovery(
             .min(PAD_CHUNK_SAMPLES)
             .min(scratch.len());
         scratch[..n].fill(0.0);
-        meta.channel
-            .write(wal, &scratch[..n])
-            .map_err(|e| e.to_string())?;
-        on_pcm(wal, &scratch[..n], None)?;
-        meta.recovery_padding -= n as u64;
+        let pcm = wal.capture_pcm(meta.channel.source(), meta.wal_format, &scratch[..n]);
+        meta.channel.write(wal, pcm).map_err(|e| e.to_string())?;
+        on_pcm(wal, pcm, None)?;
+        meta.recovery_padding = if pcm.len() == n {
+            meta.recovery_padding - n as u64
+        } else {
+            0
+        };
         return Ok(true);
     }
     let Some((format, gaps)) = meta.recovery.take() else {
@@ -857,16 +867,21 @@ fn advance_recovery(
         }
         remaining -= n;
         let pcm = meta.converter.process(&mut scratch[..n]);
-        meta.channel.write(wal, &pcm).map_err(|e| e.to_string())?;
-        on_pcm(wal, &pcm, Some(meta.native_context(cons, &scratch[..n])))?;
+        let limited = wal.capture_pcm(meta.channel.source(), meta.wal_format, &pcm);
+        meta.channel
+            .write(wal, limited)
+            .map_err(|e| e.to_string())?;
+        let native = (limited.len() == pcm.len()).then(|| meta.native_context(cons, &scratch[..n]));
+        on_pcm(wal, limited, native)?;
         meta.native_samples = meta
             .native_samples
             .checked_add(n as u64)
             .ok_or("native capture position overflow")?;
     }
     let tail = meta.converter.finish();
-    meta.channel.write(wal, &tail).map_err(|e| e.to_string())?;
-    on_pcm(wal, &tail, None)?;
+    let tail = wal.capture_pcm(meta.channel.source(), meta.wal_format, &tail);
+    meta.channel.write(wal, tail).map_err(|e| e.to_string())?;
+    on_pcm(wal, tail, None)?;
     meta.archive_warnings.extend(meta.converter.warnings());
     meta.retired_drops += cons.dropped_frames();
     *cons = meta.slot.replacement()?;
@@ -3805,11 +3820,16 @@ fn pump_drain(
     let mut abandoned = LegSamples::default();
 
     loop {
+        #[cfg(test)]
+        recording_edges::begin();
         let requested_at = supervision
             .as_ref()
             .and_then(|sup| sup.system.supervisor.stop_requested_at());
         if drain_by.is_none() && (requested_at.is_some() || stop.stopped.load(Ordering::Acquire)) {
-            drain_by = Some(Instant::now() + stop.drain);
+            let now = Instant::now();
+            #[cfg(test)]
+            let now = recording_edges::drain_time(now);
+            drain_by = Some(now + stop.drain);
             // Under supervision the pump owns the taps, so it is the pump that
             // closes them — on a detached thread, so a wedged HAL teardown
             // cannot hold the drain (#85). Done the instant the latch is first
@@ -3821,6 +3841,9 @@ fn pump_drain(
                     .supervisor
                     .endpoint_time()
                     .map(|now| requested_at.unwrap_or(now));
+                if let Some(end_ns) = endpoint_stop_ns {
+                    wal.freeze_capture_end(sup.epoch_ns, end_ns);
+                }
                 let startup_gap = sup.mic.as_ref().and_then(|m| {
                     m.supervisor.pending_startup_gap().map(|mut gap| {
                         gap.start_ns = gap
@@ -3859,6 +3882,15 @@ fn pump_drain(
             sup.last = Instant::now();
         }
 
+        let callbacks_pending = drain_by.is_some()
+            && supervision.as_ref().is_some_and(|sup| {
+                sup.system.supervisor.stop_callbacks_pending()
+                    || sup
+                        .mic
+                        .as_ref()
+                        .is_some_and(|mic| mic.supervisor.stop_callbacks_pending())
+            });
+        let settling = drain_by.is_some() && !callbacks_pending;
         let mut moved = false;
         let mut system_ready = true;
         let mut mic_ready = true;
@@ -3868,7 +3900,7 @@ fn pump_drain(
                 &mut sup.system,
                 &mut sys,
                 sup.epoch_ns,
-                drain_by.is_some(),
+                settling,
                 &mut scratch,
                 &mut |wal, pcm, native| {
                     sys_written += pcm.len() as u64;
@@ -3882,7 +3914,7 @@ fn pump_drain(
                     meta,
                     &mut mic,
                     sup.epoch_ns,
-                    drain_by.is_some(),
+                    settling,
                     &mut scratch,
                     &mut |wal, pcm, native| {
                         mic_written += pcm.len() as u64;
@@ -3898,6 +3930,8 @@ fn pump_drain(
             aec.observe(LegChannel::Mic, mic.capture_observation());
         }
 
+        #[cfg(test)]
+        recording_edges::before_drain(0);
         let n = if system_ready {
             if let Some(sup) = supervision.as_ref() {
                 pop_capture(&mut wal, &sup.system, &mut sys, &mut scratch)?
@@ -3911,7 +3945,13 @@ fn pump_drain(
             let normalized = supervision
                 .as_mut()
                 .map(|s| s.system.converter.process(&mut scratch[..n]));
-            let pcm = normalized.as_deref().unwrap_or(&scratch[..n]);
+            let unclipped = normalized.as_deref().unwrap_or(&scratch[..n]);
+            let pcm = supervision
+                .as_ref()
+                .map(|sup| &sup.system)
+                .map_or(unclipped, |meta| {
+                    wal.capture_pcm(LegChannel::System.source(), meta.wal_format, unclipped)
+                });
             // Raw first, always. Derived work can fail; this must not.
             wal.write_system(pcm)
                 .map_err(|e| format!("system write failed: {e}"))?;
@@ -3943,9 +3983,18 @@ fn pump_drain(
                     .ok_or("native system position overflow")?;
                 context
             };
-            transcription.feed_archived(&mut wal, LegChannel::System, pcm, Some(native))?;
+            if !pcm.is_empty() {
+                transcription.feed_archived(
+                    &mut wal,
+                    LegChannel::System,
+                    pcm,
+                    (pcm.len() == unclipped.len()).then_some(native),
+                )?;
+            }
         }
 
+        #[cfg(test)]
+        recording_edges::before_drain(1);
         let m = if mic_ready {
             if let Some(meta) = supervision.as_ref().and_then(|sup| sup.mic.as_ref()) {
                 pop_capture(&mut wal, meta, &mut mic, &mut scratch)?
@@ -3960,7 +4009,13 @@ fn pump_drain(
                 .as_mut()
                 .and_then(|s| s.mic.as_mut())
                 .map(|meta| meta.converter.process(&mut scratch[..m]));
-            let pcm = normalized.as_deref().unwrap_or(&scratch[..m]);
+            let unclipped = normalized.as_deref().unwrap_or(&scratch[..m]);
+            let pcm = supervision
+                .as_ref()
+                .and_then(|sup| sup.mic.as_ref())
+                .map_or(unclipped, |meta| {
+                    wal.capture_pcm(LegChannel::Mic.source(), meta.wal_format, unclipped)
+                });
             // Raw first here too, for the same reason as the system leg.
             wal.write_mic(pcm)
                 .map_err(|e| format!("mic write failed: {e}"))?;
@@ -3991,7 +4046,14 @@ fn pump_drain(
                     .ok_or("native microphone position overflow")?;
                 context
             };
-            transcription.feed_archived(&mut wal, LegChannel::Mic, pcm, Some(native))?;
+            if !pcm.is_empty() {
+                transcription.feed_archived(
+                    &mut wal,
+                    LegChannel::Mic,
+                    pcm,
+                    (pcm.len() == unclipped.len()).then_some(native),
+                )?;
+            }
         }
 
         if last_capture_checkpoint.elapsed() >= Duration::from_secs(2) {
@@ -4003,24 +4065,34 @@ fn pump_drain(
             aec.poll();
         }
 
+        let drain_now = Instant::now();
+        #[cfg(test)]
+        let drain_now = if drain_by.is_some() {
+            recording_edges::drain_time(drain_now)
+        } else {
+            drain_now
+        };
         match drain_by {
             // Still recording. Nothing to do but wait for more audio.
+            #[cfg(test)]
+            None if recording_edges::active() => {}
             None if !moved => std::thread::sleep(IDLE_POLL),
             None => {}
             // Draining, and there was nothing left to drain: the ordinary end
             // of every meeting, and the only exit this loop used to have.
-            Some(_) if !moved => break,
+            Some(_) if !moved && !callbacks_pending => break,
             // Draining, and still behind when the deadline expired. What is
             // left in the rings is audio nobody will ever write — but the
             // finalize below still runs, which is the whole point: a session
             // left unfinalized is one `promote::pending` skips for good.
-            Some(by) if Instant::now() >= by => {
+            Some(by) if drain_now >= by => {
                 abandoned = LegSamples {
                     system: sys.slots() as u64,
                     mic: mic.slots() as u64,
                 };
                 break;
             }
+            Some(_) if !moved => std::thread::sleep(IDLE_POLL),
             Some(_) => {}
         }
     }
@@ -4039,18 +4111,19 @@ fn pump_drain(
 
     if let Some(sup) = supervision.as_mut() {
         let tail = sup.system.converter.finish();
-        wal.write_system(&tail).map_err(|e| e.to_string())?;
+        let tail = wal.capture_pcm(LegChannel::System.source(), sup.system.wal_format, &tail);
+        wal.write_system(tail).map_err(|e| e.to_string())?;
         sys_written += tail.len() as u64;
-        transcription.feed_archived(&mut wal, LegChannel::System, &tail, None)?;
+        transcription.feed_archived(&mut wal, LegChannel::System, tail, None)?;
         if let Some(end_ns) = endpoint_stop_ns {
-            sys_written += wal
-                .finish_capture_track(
-                    LegChannel::System.source(),
-                    sup.system.wal_format,
-                    sup.epoch_ns,
-                    end_ns,
-                )
-                .map_err(|error| error.to_string())?;
+            wal.finish_capture_track(
+                LegChannel::System.source(),
+                sup.system.wal_format,
+                sup.epoch_ns,
+                end_ns,
+            )
+            .map_err(|error| error.to_string())?;
+            sys_written = wal.track_samples(LegChannel::System.source());
         } else {
             wal.write_silence_tail(LegChannel::System.source(), sup.system.recovery_padding)
                 .map_err(|error| error.to_string())?;
@@ -4058,18 +4131,19 @@ fn pump_drain(
         }
         if let Some(mic) = sup.mic.as_mut() {
             let tail = mic.converter.finish();
-            wal.write_mic(&tail).map_err(|e| e.to_string())?;
+            let tail = wal.capture_pcm(LegChannel::Mic.source(), mic.wal_format, &tail);
+            wal.write_mic(tail).map_err(|e| e.to_string())?;
             mic_written += tail.len() as u64;
-            transcription.feed_archived(&mut wal, LegChannel::Mic, &tail, None)?;
+            transcription.feed_archived(&mut wal, LegChannel::Mic, tail, None)?;
             if let Some(end_ns) = endpoint_stop_ns {
-                mic_written += wal
-                    .finish_capture_track(
-                        LegChannel::Mic.source(),
-                        mic.wal_format,
-                        sup.epoch_ns,
-                        end_ns,
-                    )
-                    .map_err(|error| error.to_string())?;
+                wal.finish_capture_track(
+                    LegChannel::Mic.source(),
+                    mic.wal_format,
+                    sup.epoch_ns,
+                    end_ns,
+                )
+                .map_err(|error| error.to_string())?;
+                mic_written = wal.track_samples(LegChannel::Mic.source());
             } else {
                 wal.write_silence_tail(LegChannel::Mic.source(), mic.recovery_padding)
                     .map_err(|error| error.to_string())?;
@@ -5250,6 +5324,118 @@ mod supervised_recovery_tests {
             activity,
             counters,
         )
+    }
+
+    fn run_recording_edge(case: recording_edges::Case) -> Result<(), String> {
+        use recording_edges::{FORMAT, Fixture, RATE, RING};
+        let fixture = Fixture::new(case);
+        let archive = TrackFormat::new(RATE, 1);
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let wal = SessionWal::create_with_formats(root.path(), archive, Some(archive))
+            .map_err(|e| e.to_string())?;
+        let dir = wal.dir().to_owned();
+        let make_leg = |i, channel, id, label| {
+            let (mut meta, _, activity, counters) =
+                fake_leg(label, channel, id, archive, &fixture.clock);
+            let (producer, consumer) = AudioRing::with_capacity_frames(RING);
+            meta.slot = ProducerSlot::holding(producer);
+            let slot = meta.slot.clone();
+            meta.supervisor =
+                fixture.supervisor(i, move || slot.sink(activity.clone(), counters.clone(), 1));
+            meta.supervisor.start().map_err(|e| e.to_string())?;
+            Ok::<_, String>((meta, consumer))
+        };
+        let (system, sys_cons) =
+            make_leg(0, LegChannel::System, TapId::system_default(), "system")?;
+        let (mic, mic_cons) = make_leg(1, LegChannel::Mic, TapId::mic("default"), "mic")?;
+        let sup = Supervision {
+            plat: Arc::new(MockPlatform::macos_taps()),
+            epoch_ns: 0,
+            system,
+            mic: Some(mic),
+            interval: Duration::ZERO,
+            last: Instant::now(),
+        };
+        fixture.run(|| {
+            pump_drain(
+                wal,
+                sys_cons,
+                mic_cons,
+                FORMAT,
+                Some(FORMAT),
+                SttFeeds::default(),
+                PumpStop {
+                    capture: None,
+                    stopped: &AtomicBool::new(false),
+                    drain: DRAIN_DEADLINE,
+                },
+                Some(sup),
+            )
+        })?;
+        case.check(&dir)
+    }
+
+    #[test]
+    fn recording_edge_stop_has_a_drain_deadline() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case::at(
+            recording_edges::StopAt::DrainDeadline,
+        ))
+    }
+
+    #[test]
+    fn recording_edge_first_packet_cannot_bypass_startup_gap() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case {
+            race_first: true,
+            ..recording_edges::Case::at(recording_edges::StopAt::Startup)
+        })
+    }
+
+    #[test]
+    fn recording_edge_first_packet_timestamp_error_cannot_set_anchor() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case {
+            bad_first: true,
+            ..recording_edges::Case::at(recording_edges::StopAt::Startup)
+        })
+    }
+
+    #[test]
+    fn recording_edge_stop_after_admission_preserves_pcm_while_start_returns() -> Result<(), String>
+    {
+        run_recording_edge(recording_edges::Case::at(
+            recording_edges::StopAt::AdmittedDuringReopen,
+        ))
+    }
+
+    #[test]
+    fn recording_edge_stop_before_handoff_keeps_accepted_pcm() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case::at(
+            recording_edges::StopAt::BeforeRecovered,
+        ))
+    }
+
+    #[test]
+    fn recording_edge_finalization_trims_a_previously_written_overhang() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case::at(
+            recording_edges::StopAt::FutureCommitted,
+        ))
+    }
+
+    #[test]
+    fn recording_edge_stop_clips_a_queued_future_packet_and_gap() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case::at(
+            recording_edges::StopAt::FutureFirst,
+        ))
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+        #[test]
+        fn recording_edge_property(case in recording_edges::cases()) {
+            for case in case.at_each_stop() {
+                let result = run_recording_edge(case);
+                proptest::prop_assert!(result.is_ok(), "case {case:?}: {result:?}");
+            }
+        }
     }
 
     /// Issue #82 at the daemon layer: a stalled leg is rebuilt and its gap is
@@ -6948,4 +7134,12 @@ mod capture_admission_tests {
         assert_eq!(control.ready.session_id().as_deref(), Some("owned-capture"));
         assert_eq!(control.ready.capture_started_at_ms(), Some(1000));
     }
+}
+
+#[cfg(test)]
+mod recording_edges {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fotw-audio/tests/support/recording_edges.rs"
+    ));
 }

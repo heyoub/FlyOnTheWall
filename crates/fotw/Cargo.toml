@@ -10,3 +10,6 @@ repository.workspace = true
 fotw-audio = { path = "../fotw-audio" }
 fotw-pipeline = { path = "../fotw-pipeline" }
 fotwd = { path = "../fotwd" }
+
+[dev-dependencies]
+proptest = { version = "1.9", default-features = false, features = ["std"] }

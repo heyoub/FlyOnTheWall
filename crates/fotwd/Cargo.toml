@@ -78,6 +78,7 @@ flate2 = "1"
 tar = { version = "0.4.46", default-features = false }
 
 [dev-dependencies]
+proptest = { version = "1.9", default-features = false, features = ["std"] }
 # The model-free speech helper, rebuilt for each test run (`testing::fake_helper`).
 fotw-speechd-client = { path = "../fotw-speechd-client", features = ["testing"] }
 # This crate, on itself, purely to turn `test-guards` on for the library that

@@ -92,13 +92,9 @@ impl WindowsPlatform {
         if device.as_str() != wasapi_core::DEFAULT_DEVICE {
             return Err(TapError::DeviceNotFound(device.clone()));
         }
-        let uid = com::on_com_thread(QUERY_TIMEOUT, || {
-            let en = devices::enumerator()?;
-            let device = devices::resolve_mic(&en, &TapId::mic(wasapi_core::DEFAULT_DEVICE))?;
-            devices::device_id(&device)
-        })?;
+        // The worker resolves and publishes its endpoint after activation.
         Ok(WasapiTap::new(
-            TapId::mic(uid),
+            TapId::mic(wasapi_core::DEFAULT_DEVICE),
             Leg::Mic,
             hint,
             self.bus.clone(),

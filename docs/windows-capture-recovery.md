@@ -3,7 +3,8 @@
 Each leg follows its own console-role default. The notification callback only
 marks the role dirty. The supervisor compares the freshly resolved default
 against the endpoint ID returned by native Start. It retains unresolved route
-changes across debounce, cooldown, and recovery. A matching ID consumes no
+changes across debounce, cooldown, and recovery. A transient lookup failure
+keeps a known discrepancy for the next eligible poll. A matching ID consumes no
 attempt. Comparisons can run during cooldown and keep a resolved mismatch
 until reopening is eligible. Session disconnect and capture failures can independently retire a
 generation even when the endpoint ID stayed the same. An endpoint comparison
@@ -29,9 +30,12 @@ storage stall can exhaust PCM capacity and appear as missing samples.
 The first Stop request freezes the host-clock boundary. Native activation,
 Start, startup acknowledgement, and callback admission share that boundary.
 Stop can win while native code is blocked. A late activation is released
-without starting and a late acknowledgement cannot publish a replacement
-generation. The live packet loop checks an atomic disconnect reason and
-collects delayed session details only after an invalidation.
+without starting. Once Start succeeds, the pump takes ownership of its
+handoff even if Stop arrives before the event is consumed. Accepted callbacks
+can finish publishing. Stop bounds the drain in both recorders, and native
+teardown runs off the pump thread. The live packet loop checks an atomic
+disconnect reason and collects delayed session details only after an
+invalidation.
 
 ## Timeline
 
@@ -46,10 +50,14 @@ synchronous PCM callback fallback.
 A timestamp-error packet contributes its observed frame count. Its reported
 position and QPC stamp cannot insert a gap or reset the position baseline.
 
-At generation boundaries the recorder finishes the old format converter and
-uses the next generation's first packet to select the end of the missing
-interval. The archive cursor sets its start. At Stop the same cursor gives
-the remaining missing tail through the stop boundary. Inside a generation
+At startup and each handoff the pump waits for evidence of the generation's
+first packet before it can drain that ring. A qualified stamp selects the
+end of its missing prefix. An uncertain first stamp leaves the packet at
+the archive cursor. At a handoff the recorder finishes the old format
+converter before placing the new one. On endpoint tracks the frozen Stop
+boundary clips remaining writes and gap metadata. Finalization truncates any
+already-persisted presentation overhang or extends a missing tail sparsely
+to the same sample boundary. Inside a generation
 the recorder scales native spans through the same frame-count rule as the
 converter. This keeps archive PCM and manifest offsets consistent. Captured
 digital silence remains a native packet. Gap records use millisecond

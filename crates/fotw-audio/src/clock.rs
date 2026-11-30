@@ -14,37 +14,70 @@
 
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// The recording owner's one-way Stop boundary, shared with capture workers.
 #[derive(Clone, Debug)]
-pub struct CaptureStop(Arc<AtomicU64>);
+pub struct CaptureStop(Arc<StopState>);
+
+#[derive(Debug)]
+struct StopState {
+    requested: AtomicU64,
+    callbacks: AtomicUsize,
+}
+
+pub(crate) struct CaptureAdmission<'a>(&'a AtomicUsize);
+
+impl Drop for CaptureAdmission<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl Default for CaptureStop {
     fn default() -> Self {
-        Self(Arc::new(AtomicU64::new(u64::MAX)))
+        Self(Arc::new(StopState {
+            requested: AtomicU64::new(u64::MAX),
+            callbacks: AtomicUsize::new(0),
+        }))
     }
 }
 
 impl CaptureStop {
     /// Freeze the boundary at the first accepted request on the capture clock.
     pub fn request_at(&self, host_ns: u64) {
-        let _ = self.0.compare_exchange(
+        let _ = self.0.requested.compare_exchange(
             u64::MAX,
             host_ns.min(u64::MAX - 1),
-            Ordering::AcqRel,
-            Ordering::Acquire,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
         );
     }
 
     /// The frozen stop instant, if Stop has been requested.
     #[must_use]
     pub fn requested_at(&self) -> Option<u64> {
-        let now = self.0.load(Ordering::Acquire);
+        let now = self.0.requested.load(Ordering::SeqCst);
         (now != u64::MAX).then_some(now)
     }
+
+    pub(crate) fn admit_callback(&self) -> Option<CaptureAdmission<'_>> {
+        let callbacks = &self.0.callbacks;
+        // Begin before checking Stop. Once it is requested, a pump that sees
+        // zero knows no further admitted callback can publish to the rings.
+        callbacks.fetch_add(1, Ordering::SeqCst);
+        let admitted = CaptureAdmission(callbacks);
+        self.requested_at().is_none().then_some(admitted)
+    }
+
+    /// An admitted callback may still be publishing its samples.
+    #[must_use]
+    pub fn callbacks_pending(&self) -> bool {
+        self.0.callbacks.load(Ordering::SeqCst) != 0
+    }
 }
+
 /// A source of monotonic nanoseconds.
 ///
 /// `Send + Sync` because the supervisor holds one behind an `Arc` and is
@@ -103,6 +136,19 @@ pub fn epoch() -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_waits_for_admitted_callbacks_and_rejects_new_ones() {
+        let stop = CaptureStop::default();
+        let admitted = stop.admit_callback();
+        assert!(admitted.is_some());
+        stop.request_at(123);
+        assert!(stop.admit_callback().is_none());
+        assert!(stop.callbacks_pending());
+        drop(admitted);
+        assert!(!stop.callbacks_pending());
+        assert_eq!(stop.requested_at(), Some(123));
+    }
 
     #[test]
     fn host_ns_is_monotonic() {

@@ -41,6 +41,10 @@
 //! capture, then succeeds after teardown. On a fatal wait failure, confirm the
 //! fault is reported before releasing the injected Stop hang, followed by
 //! recovery in the same process.
+//! Stop during startup and immediately after a reopen. Check that the archive
+//! keeps pre-Stop PCM, excludes any loopback presentation overhang, and has
+//! the same elapsed duration on both tracks. Repeat with a quiet endpoint.
+//!
 //! Block endpoint activation during a reopen, request Stop, then release
 //! activation. Verify the replacement does not start and the archive uses the
 //! original Stop boundary. Disable endpoint notifications and verify that a

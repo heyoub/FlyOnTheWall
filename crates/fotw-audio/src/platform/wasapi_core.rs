@@ -1497,6 +1497,19 @@ impl CaptureCounters {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recording_edge_default_mic_constructor_leaves_endpoint_io_to_worker() {
+        // Check the constructor boundary without opening a device on the test host.
+        let source = include_str!("windows/mod.rs");
+        let mic_constructor = source
+            .split_once("pub fn open_mic_typed(")
+            .and_then(|(_, tail)| tail.split_once("pub fn open_system_typed("))
+            .map(|(body, _)| body)
+            .unwrap_or_default();
+        assert!(mic_constructor.contains("TapId::mic(wasapi_core::DEFAULT_DEVICE)"));
+        assert!(!mic_constructor.contains("com::on_com_thread"));
+    }
+
     use super::*;
 
     fn float_stereo() -> RawMixFormat {

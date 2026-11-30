@@ -53,8 +53,8 @@ use fotw_audio::{
     AudioPlatform, CaptureTimestamp, DeviceId, FormatRequest, FrameFlags, FrameSink, PlatformProbe,
     StreamFormat, SystemScope, TapError, TapId, platform,
 };
-use fotw_pipeline::ring::{AudioRing, RingConsumer, RingProducer};
-use fotw_pipeline::wal::{SessionFormats, SessionWal, TrackFormat};
+use fotw_pipeline::ring::{AudioRing, CaptureAnchor, RingConsumer, RingProducer};
+use fotw_pipeline::wal::{CAPTURE_DRAIN_DEADLINE, SessionFormats, SessionWal, TrackFormat};
 
 /// Ring capacity. Ten seconds is generous — the pump drains every 100 ms —
 /// but the cost is 1.3 MB and the benefit is surviving a stalled disk.
@@ -443,7 +443,7 @@ fn pump_recording(
     let mut scratch = vec![0.0f32; 48_000];
     let mut written = vec![0u64; legs.len()];
     let mut last_supervise = Instant::now();
-    let mut stopping = false;
+    let mut drain_by = None;
     let mut stop_ns = None;
     for (_, leg) in &mut legs {
         leg.supervisor.set_stop(stop.clone());
@@ -453,11 +453,21 @@ fn pump_recording(
         // Stop capture the moment the caller asks, then keep draining what
         // is already in the rings. Supervising a tap the user deliberately
         // ended would read its silence as a fault and rebuild it.
-        if !stopping && let Some(requested_at) = stop.requested_at() {
-            stopping = true;
+        #[cfg(test)]
+        recording_edges::begin();
+        if drain_by.is_none()
+            && let Some(requested_at) = stop.requested_at()
+        {
+            let now = Instant::now();
+            #[cfg(test)]
+            let now = recording_edges::drain_time(now);
+            drain_by = Some(now + CAPTURE_DRAIN_DEADLINE);
             stop_ns = legs
                 .iter()
                 .find_map(|(_, leg)| leg.supervisor.endpoint_time().map(|_| requested_at));
+            if let Some(end_ns) = stop_ns {
+                wal.freeze_capture_end(session_epoch_ns, end_ns);
+            }
             for (_, leg) in &mut legs {
                 let startup_gap = leg.supervisor.pending_startup_gap().map(|mut gap| {
                     gap.start_ns = gap
@@ -465,7 +475,11 @@ fn pump_recording(
                         .max(leg.startup_padded_until.unwrap_or(session_epoch_ns));
                     gap
                 });
-                let _ = leg.supervisor.stop();
+                if let Some(mut tap) = leg.supervisor.take_running_tap() {
+                    std::thread::spawn(move || {
+                        let _ = tap.stop();
+                    });
+                }
                 if let Some(gap) = startup_gap.filter(|_| stop_ns.is_none()) {
                     let gap = CaptureGap {
                         start_ns: gap.start_ns.max(session_epoch_ns),
@@ -476,6 +490,8 @@ fn pump_recording(
             }
         }
 
+        let stopping = drain_by.is_some();
+        let callbacks_pending = stopping && stop.callbacks_pending();
         let mut moved = false;
         for (i, (channel, leg)) in legs.iter_mut().enumerate() {
             moved |= advance_recovery(
@@ -483,24 +499,30 @@ fn pump_recording(
                 *channel,
                 leg,
                 session_epoch_ns,
-                stopping,
+                stopping && !callbacks_pending,
                 &mut scratch,
             )?;
+            #[cfg(test)]
+            recording_edges::before_drain(i);
             if leg.awaiting_packet.is_some() || leg.recovery_padding > 0 {
                 continue;
             }
             let n = pop_capture(&mut wal, *channel, leg, &mut scratch)?;
             if n > 0 {
                 let pcm = leg.converter.process(&mut scratch[..n]);
+                let pcm = wal.capture_pcm(channel.source(), leg.wal_format, &pcm);
                 channel
-                    .write(&mut wal, &pcm)
+                    .write(&mut wal, pcm)
                     .map_err(|e| format!("{} write failed: {e}", leg.label))?;
                 written[i] += pcm.len() as u64;
                 moved = true;
             }
         }
 
-        if !stopping && last_supervise.elapsed() >= SUPERVISE_INTERVAL {
+        let due = last_supervise.elapsed() >= SUPERVISE_INTERVAL;
+        #[cfg(test)]
+        let due = due || recording_edges::active();
+        if !stopping && due {
             last_supervise = Instant::now();
             for (channel, leg) in &mut legs {
                 if stop.requested_at().is_some() {
@@ -510,9 +532,21 @@ fn pump_recording(
             }
         }
 
+        if drain_by.is_some_and(|by| {
+            let now = Instant::now();
+            #[cfg(test)]
+            let now = recording_edges::drain_time(now);
+            now >= by
+        }) {
+            break;
+        }
         if !moved {
-            if stopping {
+            if stopping && !callbacks_pending {
                 break;
+            }
+            #[cfg(test)]
+            if recording_edges::active() {
+                continue;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -520,12 +554,17 @@ fn pump_recording(
 
     for (i, (channel, leg)) in legs.iter_mut().enumerate() {
         let tail = leg.converter.finish();
-        channel.write(&mut wal, &tail).map_err(|e| e.to_string())?;
+        let tail = wal.capture_pcm(channel.source(), leg.wal_format, &tail);
+        channel.write(&mut wal, tail).map_err(|e| e.to_string())?;
         written[i] += tail.len() as u64 + leg.boundary_samples;
         if let Some(stop_ns) = stop_ns {
-            written[i] += wal
-                .finish_capture_track(channel.source(), leg.wal_format, session_epoch_ns, stop_ns)
+            wal.finish_capture_track(channel.source(), leg.wal_format, session_epoch_ns, stop_ns)
                 .map_err(|e| e.to_string())?;
+            written[i] = wal.track_samples(channel.source());
+        } else {
+            wal.write_silence_tail(channel.source(), leg.recovery_padding)
+                .map_err(|e| e.to_string())?;
+            written[i] += leg.recovery_padding;
         }
         for warning in leg.converter.warnings() {
             println!("  ! [{}] {warning}", leg.label);
@@ -579,13 +618,15 @@ fn supervise(
     // an input device, so feeding it here would corroborate the mic's silence
     // with a fact about the speakers. `Unknown` disables the silence rule for
     // this leg and leaves starvation — which is the real mic failure — armed.
-    let _ = match channel {
+    let _outcome = match channel {
         Channel::System => leg.supervisor.poll(activity, &PlatformProbe(plat)),
         Channel::Mic => leg.supervisor.poll(activity, &OutputActivity::Unknown),
     };
-    if leg.supervisor.stop_requested_at().is_some() {
-        return Ok(());
-    }
+    #[cfg(test)]
+    recording_edges::after_poll(matches!(
+        _outcome,
+        fotw_audio::supervisor::PollOutcome::Rebuilt
+    ));
 
     for event in leg.supervisor.drain_events() {
         if event.is_user_visible()
@@ -597,6 +638,9 @@ fn supervise(
         if let HealthEvent::Recovered { gaps, format, .. } = event {
             leg.recovery = Some((format, gaps));
         }
+    }
+    if leg.supervisor.stop_requested_at().is_some() {
+        return Ok(());
     }
     if let (Some(until), Some(mut gap)) = (
         leg.startup_padded_until,
@@ -649,28 +693,27 @@ fn advance_recovery(
     scratch: &mut [f32],
 ) -> Result<bool, String> {
     if leg.awaiting_packet.is_none()
-        && leg.recovery.is_none()
         && leg.recovery_padding == 0
         && leg.supervisor.endpoint_time().is_some()
         && wal.track_samples(channel.source()) == 0
-        && let Some(end_ns) = leg
-            .consumer
-            .first_capture_host_ns()
-            .filter(|ns| *ns > epoch_ns)
     {
+        // Establish the gate before checking the producer's publication.
+        // A packet racing this turn stays queued until its anchor is handled.
         leg.awaiting_packet = Some(CaptureGap {
             start_ns: epoch_ns,
-            end_ns,
+            end_ns: epoch_ns,
             kind: GapKind::Unwritten,
             reason: fotw_audio::supervisor::GapReason::InitiallyUnavailable,
         });
     }
     if let Some(mut gap) = leg.awaiting_packet {
-        let first_host_ns = leg.consumer.first_capture_host_ns();
-        // If Stop wins before the first packet, keep the known portion of the
-        // gap reported by the supervisor.
-        if first_host_ns.is_some() || stopping {
-            gap.end_ns = first_host_ns.unwrap_or(gap.end_ns);
+        let anchor = leg.consumer.capture_anchor();
+        if anchor.is_some() || stopping || leg.recovery.is_some() {
+            match anchor {
+                Some(CaptureAnchor::Qualified(host)) => gap.end_ns = wal.cap_capture_host(host),
+                Some(CaptureAnchor::Uncertain) => gap.end_ns = epoch_ns,
+                None => gap.end_ns = wal.cap_capture_host(gap.end_ns),
+            }
             (gap.start_ns, leg.recovery_padding) =
                 wal.samples_before_host(channel.source(), leg.wal_format, epoch_ns, gap.end_ns);
             mark_gap(wal, leg.label, &gap, epoch_ns)?;
@@ -691,11 +734,14 @@ fn advance_recovery(
             .min(PAD_CHUNK_SAMPLES)
             .min(scratch.len());
         scratch[..n].fill(0.0);
-        channel
-            .write(wal, &scratch[..n])
-            .map_err(|e| e.to_string())?;
-        leg.recovery_padding -= n as u64;
-        leg.boundary_samples += n as u64;
+        let pcm = wal.capture_pcm(channel.source(), leg.wal_format, &scratch[..n]);
+        channel.write(wal, pcm).map_err(|e| e.to_string())?;
+        leg.recovery_padding = if pcm.len() == n {
+            leg.recovery_padding - n as u64
+        } else {
+            0
+        };
+        leg.boundary_samples += pcm.len() as u64;
         return Ok(true);
     }
     let Some((format, gaps)) = leg.recovery.take() else {
@@ -723,11 +769,13 @@ fn advance_recovery(
         }
         remaining -= n;
         let pcm = leg.converter.process(&mut scratch[..n]);
-        channel.write(wal, &pcm).map_err(|e| e.to_string())?;
+        let pcm = wal.capture_pcm(channel.source(), leg.wal_format, &pcm);
+        channel.write(wal, pcm).map_err(|e| e.to_string())?;
         leg.boundary_samples += pcm.len() as u64;
     }
     let tail = leg.converter.finish();
-    channel.write(wal, &tail).map_err(|e| e.to_string())?;
+    let tail = wal.capture_pcm(channel.source(), leg.wal_format, &tail);
+    channel.write(wal, tail).map_err(|e| e.to_string())?;
     leg.boundary_samples += tail.len() as u64;
     for warning in leg.converter.warnings() {
         println!("  ! [{}] {warning}", leg.label);
@@ -871,6 +919,102 @@ mod tests {
     use fotw_audio::AudioTap;
     use fotw_audio::supervisor::GapReason;
     use fotw_audio::testing::{FakeTap, ManualClock, MockPlatform, SinkHandle};
+
+    fn run_recording_edge(case: recording_edges::Case) -> Result<(), String> {
+        use recording_edges::{Fixture, RATE, RING};
+        let fixture = Fixture::new(case);
+        let archive = TrackFormat::new(RATE, 1);
+        static NEXT_EDGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let case_id = NEXT_EDGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = scratch_dir(&format!("recording-edge-{case_id}"));
+        let wal = SessionWal::create_with_formats(&root, archive, Some(archive))
+            .map_err(|e| e.to_string())?;
+        let dir = wal.dir().to_owned();
+        let mut legs = Vec::new();
+        for (i, channel, id, label) in [
+            (0, Channel::System, TapId::system_default(), "system"),
+            (1, Channel::Mic, TapId::mic("default"), "mic"),
+        ] {
+            let mut leg = fake_leg(label, id, archive, &fixture.clock);
+            let (producer, consumer) = AudioRing::with_capacity_frames(RING);
+            leg.slot = ProducerSlot::holding(producer);
+            leg.consumer = consumer;
+            let slot = leg.slot.clone();
+            let counters = leg.counters.clone();
+            leg.supervisor = fixture.supervisor(i, move || slot.sink(counters.clone(), 1));
+            leg.supervisor.start().map_err(|e| e.to_string())?;
+            legs.push((channel, leg));
+        }
+        let stop = fixture.stop.clone();
+        let result =
+            fixture.run(|| pump_recording(wal, legs, &MockPlatform::macos_taps(), 0, &stop));
+        let result = result.and_then(|_| case.check(&dir));
+        std::fs::remove_dir_all(root).map_err(|e| e.to_string())?;
+        result
+    }
+
+    #[test]
+    fn recording_edge_stop_has_a_drain_deadline() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case::at(
+            recording_edges::StopAt::DrainDeadline,
+        ))
+    }
+
+    #[test]
+    fn recording_edge_first_packet_cannot_bypass_startup_gap() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case {
+            race_first: true,
+            ..recording_edges::Case::at(recording_edges::StopAt::Startup)
+        })
+    }
+
+    #[test]
+    fn recording_edge_first_packet_timestamp_error_cannot_set_anchor() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case {
+            bad_first: true,
+            ..recording_edges::Case::at(recording_edges::StopAt::Startup)
+        })
+    }
+
+    #[test]
+    fn recording_edge_stop_after_admission_preserves_pcm_while_start_returns() -> Result<(), String>
+    {
+        run_recording_edge(recording_edges::Case::at(
+            recording_edges::StopAt::AdmittedDuringReopen,
+        ))
+    }
+
+    #[test]
+    fn recording_edge_stop_before_handoff_keeps_accepted_pcm() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case::at(
+            recording_edges::StopAt::BeforeRecovered,
+        ))
+    }
+
+    #[test]
+    fn recording_edge_finalization_trims_a_previously_written_overhang() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case::at(
+            recording_edges::StopAt::FutureCommitted,
+        ))
+    }
+
+    #[test]
+    fn recording_edge_stop_clips_a_queued_future_packet_and_gap() -> Result<(), String> {
+        run_recording_edge(recording_edges::Case::at(
+            recording_edges::StopAt::FutureFirst,
+        ))
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+        #[test]
+        fn recording_edge_property(case in recording_edges::cases()) {
+            for case in case.at_each_stop() {
+                let result = run_recording_edge(case);
+                proptest::prop_assert!(result.is_ok(), "case {case:?}: {result:?}");
+            }
+        }
+    }
 
     fn supervise_and_drain(
         wal: &mut SessionWal,
@@ -1747,4 +1891,12 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[cfg(test)]
+mod recording_edges {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fotw-audio/tests/support/recording_edges.rs"
+    ));
 }
