@@ -864,3 +864,64 @@ fn a_refused_second_channel_rolls_back_both_playback_rows() {
     assert!(dir.exists());
     assert!(db.audio_inventory().unwrap()[0].audio.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn promotion_resume_does_not_read_the_legacy_transcript_log() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    const CHILD_ROOT: &str = "FOTW_TEST_RESUME_PROMOTION_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let mut db = db_at(&root);
+        let done = retention::resume_promotions(&mut db, &root);
+        assert_eq!(done.len(), 1, "expected one resumed promotion");
+        assert!(done[0].is_ok(), "{done:?}");
+        assert_eq!(db.audio_inventory().unwrap()[0].audio.len(), 2);
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = finished_session(root.path());
+    let mut db = db_at(root.path());
+    let mut meeting = NewMeeting::new("fixture-device", "UTC");
+    meeting.started_at_ms = NOW as i64;
+    let id = db.meetings().create(meeting).unwrap();
+    drop(db);
+    fotw_pipeline::promote::claim(&dir, &id, NOW).unwrap();
+    fotw_pipeline::promote::encode(&dir).unwrap();
+    let published = fotw_pipeline::promote::publish(&dir, root.path()).unwrap();
+    fotw_pipeline::promote::stamp(&dir, &published).unwrap();
+
+    // A FIFO with no writer blocks a reader. The archive and alias
+    // evidence are already complete and never require this separate log.
+    let log = dir.join("stt.jsonl");
+    std::fs::remove_file(&log).unwrap();
+    assert!(Command::new("mkfifo").arg(log).status().unwrap().success());
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "promotion_resume_does_not_read_the_legacy_transcript_log",
+        ])
+        .env(CHILD_ROOT, root.path())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "{status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("resuming the promotion blocked on the unrelated transcript log");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !dir.exists(),
+        "verified and indexed audio should retire the session"
+    );
+}
