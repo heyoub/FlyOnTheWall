@@ -2,9 +2,7 @@
 //! helpers every other file uses. Each `unsafe` block here is one call.
 
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use ::windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
@@ -168,112 +166,16 @@ pub(super) fn qpc_ns() -> u64 {
     u64::try_from(c * 1_000_000_000 / u128::from(freq)).unwrap_or(u64::MAX)
 }
 
-/// Run `f` on a short-lived thread inside the MTA and wait for its answer.
-///
-/// Used for enumeration and probes from callers whose own thread and
-/// apartment we do not own (a tokio worker, a UI thread). Bounded: a wedged
-/// audio service turns into an error after `timeout`. See [`QueryGate`] for
-/// what happens to the helper thread then.
+#[cfg(test)]
+pub(super) use super::super::query::QueryGate;
+use super::super::query::{QueryPurpose, run_query};
+
 pub(super) fn on_com_thread<T: Send + 'static>(
+    purpose: QueryPurpose,
     timeout: Duration,
     f: impl FnOnce() -> Result<T, TapError> + Send + 'static,
 ) -> Result<T, TapError> {
-    static QUERIES: QueryGate = QueryGate::new();
-    QUERIES.run(timeout, f)
-}
-
-const RUNNING: u8 = 0;
-const FINISHED: u8 = 1;
-const ABANDONED: u8 = 2;
-
-/// Bounds the helper threads a wedged audio service can accumulate.
-///
-/// A call into the service cannot be cancelled, so a query whose caller gave
-/// up waiting leaves its thread blocked inside the service. While any such
-/// abandoned query is still outstanding, the service is evidently not
-/// answering, and every later query is refused at once with the same
-/// timeout error instead of starting another thread that would block the
-/// same way. Abandoned threads are therefore bounded by the callers that
-/// were already waiting when the service stopped answering. When the
-/// abandoned query finally returns, queries start again.
-pub(super) struct QueryGate {
-    abandoned: AtomicUsize,
-}
-
-/// Marks a query finished when its thread ends, also by unwinding, and
-/// releases the gate if its caller had given up on it.
-struct Finish {
-    state: Arc<AtomicU8>,
-    gate: &'static QueryGate,
-}
-
-impl Drop for Finish {
-    fn drop(&mut self) {
-        if self.state.swap(FINISHED, Ordering::AcqRel) == ABANDONED {
-            self.gate.abandoned.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
-
-fn not_answering() -> TapError {
-    TapError::platform("the Windows audio service did not answer in time")
-}
-
-impl QueryGate {
-    pub(super) const fn new() -> Self {
-        Self {
-            abandoned: AtomicUsize::new(0),
-        }
-    }
-
-    /// Queries given up on and not yet returned.
-    pub(super) fn outstanding(&self) -> usize {
-        self.abandoned.load(Ordering::Acquire)
-    }
-
-    pub(super) fn run<T: Send + 'static>(
-        &'static self,
-        timeout: Duration,
-        f: impl FnOnce() -> Result<T, TapError> + Send + 'static,
-    ) -> Result<T, TapError> {
-        if self.outstanding() > 0 {
-            return Err(not_answering());
-        }
-        let state = Arc::new(AtomicU8::new(RUNNING));
-        let finish = Finish {
-            state: Arc::clone(&state),
-            gate: self,
-        };
-        let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("fotw-wasapi-query".into())
-            .spawn(move || {
-                let _finish = finish;
-                let result = Apartment::enter_mta().and_then(|_apartment| f());
-                let _ = tx.send(result);
-            })
-            .map_err(|e| TapError::io("spawning an audio query thread", e))?;
-        match rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => {
-                // Counted before the state changes, so the thread's release
-                // can never come first.
-                self.abandoned.fetch_add(1, Ordering::AcqRel);
-                if state
-                    .compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    // It finished just now: nothing is left running.
-                    self.abandoned.fetch_sub(1, Ordering::AcqRel);
-                    if let Ok(result) = rx.try_recv() {
-                        return result;
-                    }
-                }
-                Err(not_answering())
-            }
-            Err(RecvTimeoutError::Disconnected) => Err(TapError::platform(
-                "an audio query thread ended without an answer",
-            )),
-        }
-    }
+    run_query(purpose, timeout, move || {
+        Apartment::enter_mta().and_then(|_apartment| f())
+    })
 }

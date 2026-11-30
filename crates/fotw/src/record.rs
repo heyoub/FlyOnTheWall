@@ -133,13 +133,6 @@ impl FrameSink for RingSink {
         }
     }
 
-    fn on_silence_gap(&mut self, samples: u64) -> bool {
-        if let Some(producer) = self.producer.as_mut() {
-            producer.push_silence_gap(samples);
-        }
-        true
-    }
-
     fn on_error(&mut self, _e: TapError) {}
 }
 
@@ -594,6 +587,9 @@ fn pump_recording(
         }
     }
     wal.flush().map_err(|e| format!("flush failed: {e}"))?;
+    for warning in wal.capture_storage_warnings() {
+        eprintln!("  ! {warning}");
+    }
     let gaps = wal.manifest().gaps.len();
     wal.finalize()
         .map_err(|e| format!("finalize failed: {e}"))?;

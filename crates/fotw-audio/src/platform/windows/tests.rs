@@ -145,7 +145,7 @@ fn a_wedged_query_is_not_joined_by_more_stuck_threads() {
     use std::sync::mpsc::{self, TryRecvError};
     use std::time::Instant;
 
-    static GATE: com::QueryGate = com::QueryGate::new();
+    static GATE: com::QueryGate = com::QueryGate::new(1);
     let (first_started, first) = mpsc::channel();
     let (release, wedged) = mpsc::channel::<()>();
     let r = GATE.run(Duration::from_millis(50), move || {
@@ -192,7 +192,7 @@ fn a_wedged_query_is_not_joined_by_more_stuck_threads() {
 fn an_abandoned_query_that_panics_still_releases_the_gate() {
     use std::time::Instant;
 
-    static GATE: com::QueryGate = com::QueryGate::new();
+    static GATE: com::QueryGate = com::QueryGate::new(1);
     let (release, wedged) = std::sync::mpsc::channel::<()>();
     let r: Result<(), TapError> = GATE.run(Duration::from_millis(20), move || {
         let _ = wedged.recv();

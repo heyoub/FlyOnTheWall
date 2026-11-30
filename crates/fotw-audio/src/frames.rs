@@ -276,14 +276,6 @@ pub trait FrameSink: Send {
     /// A buffer of `interleaved_f32.len() / channels` frames arrived.
     fn on_frames(&mut self, interleaved_f32: &[f32], ts: CaptureTimestamp, flags: FrameFlags);
 
-    /// Accept a span of unwritten interleaved samples as silence, in arrival
-    /// order. A backend must deliver the padding through [`Self::on_frames`]
-    /// if this returns false. The following captured buffer carries the
-    /// discontinuity.
-    fn on_silence_gap(&mut self, _samples: u64) -> bool {
-        false
-    }
-
     /// The tap failed. After this the tap may deliver nothing further; the
     /// layer above decides whether to rebuild.
     fn on_error(&mut self, e: TapError);
@@ -303,10 +295,6 @@ impl<T: FrameSink + ?Sized> FrameSink for Box<T> {
     }
     fn on_frames(&mut self, interleaved_f32: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
         (**self).on_frames(interleaved_f32, ts, flags);
-    }
-
-    fn on_silence_gap(&mut self, samples: u64) -> bool {
-        (**self).on_silence_gap(samples)
     }
 
     fn on_error(&mut self, e: TapError) {

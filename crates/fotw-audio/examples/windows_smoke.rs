@@ -41,6 +41,10 @@
 //! capture, then succeeds after teardown. On a fatal wait failure, confirm the
 //! fault is reported before releasing the injected Stop hang, followed by
 //! recovery in the same process.
+//! On a sparse-capable volume, compare the allocated PCM size with the
+//! logical file length after draining a long gap. Check that the final
+//! packet reads at the expected offset and that the gap reads as zeros.
+//!
 //! After a long idle period, play a distinctive burst and stop immediately.
 //! Verify the burst survives the drain and stays at its original offset. Compare
 //! the two archives, displayed duration, and transcription end boundary.

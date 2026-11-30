@@ -438,11 +438,6 @@ impl FrameSink for RingSink {
             .push_capture_block(pcm, ts.device_frames, ts.host_ns, flags.bits());
     }
 
-    fn on_silence_gap(&mut self, samples: u64) -> bool {
-        self.producer.push_silence_gap(samples);
-        true
-    }
-
     fn on_error(&mut self, _e: TapError) {}
 }
 
@@ -543,13 +538,6 @@ impl FrameSink for SupervisedSink {
         if let Some(producer) = self.producer.as_mut() {
             let _ = producer.push_capture_block(pcm, ts.device_frames, ts.host_ns, flags.bits());
         }
-    }
-
-    fn on_silence_gap(&mut self, samples: u64) -> bool {
-        if let Some(producer) = self.producer.as_mut() {
-            producer.push_silence_gap(samples);
-        }
-        true
     }
 
     fn on_error(&mut self, _e: TapError) {}
@@ -2606,12 +2594,9 @@ pub async fn run_supervised(
             move || slot.sink(Arc::clone(&activity), counters.clone(), 1),
         )
     };
-    let _mic_watch = mic_supervisor
-        .watch_devices(&*plat)
-        .inspect_err(|error| {
-            crate::diag!("  ! [mic] device-change notifications unavailable: {error}")
-        })
-        .ok();
+    let mic_watch = endpoint_epoch
+        .is_some()
+        .then(|| mic_supervisor.watch_devices(&*plat));
     mic_supervisor.set_stop(stop_signal.0.requested.clone());
     let mic_format = mic_supervisor.start_recovering().ok();
     if mic_format.is_none() {
@@ -2622,6 +2607,13 @@ pub async fn run_supervised(
     } else {
         LegBuffers::default()
     };
+
+    let _mic_watch = mic_watch
+        .unwrap_or_else(|| plat.watch_devices(mic_supervisor.signal()))
+        .inspect_err(|error| {
+            crate::diag!("  ! [mic] device-change notifications unavailable: {error}")
+        })
+        .ok();
 
     // The system leg's supervisor owns the tap and reopens it on a stall. Its
     // sink draws the parked producer from the slot and reports to both counter
@@ -2647,16 +2639,20 @@ pub async fn run_supervised(
     // unregisters the device-change listener the watchdog leans on to notice a
     // default-device switch. A backend with no watcher still runs the stall
     // watchdog, so a failure here is not fatal.
-    let _system_watch = sys_supervisor
-        .watch_devices(&*plat)
-        .inspect_err(|error| {
-            crate::diag!("  ! [system] device-change notifications unavailable: {error}")
-        })
-        .ok();
+    let system_watch = endpoint_epoch
+        .is_some()
+        .then(|| sys_supervisor.watch_devices(&*plat));
     sys_supervisor.set_stop(stop_signal.0.requested.clone());
     let sys_format = sys_supervisor
         .start()
         .map_err(|e| format!("could not start the system tap: {e}"))?;
+
+    let _system_watch = system_watch
+        .unwrap_or_else(|| plat.watch_devices(sys_supervisor.signal()))
+        .inspect_err(|error| {
+            crate::diag!("  ! [system] device-change notifications unavailable: {error}")
+        })
+        .ok();
 
     // This is an archive policy, not a claim about an unavailable device's
     // native format. Recovery installs conversion from its authoritative format.
@@ -4295,6 +4291,7 @@ fn pump_drain(
     // the user to ignore the one prompt that matters.
     // The lease stays held past finalize, until the finisher has written the
     // meeting to the library: see `CaptureLease`.
+    capture_warnings.extend(wal.capture_storage_warnings().iter().cloned());
     let (_, capture_lease) = wal
         .finalize_keeping_lease()
         .map_err(|e| format!("finalize failed: {e}"))?;
@@ -5458,6 +5455,101 @@ mod supervised_recovery_tests {
     }
 
     #[tokio::test]
+    async fn review8_legacy_watchers_register_after_their_taps_start() {
+        use fotw_audio::{
+            AppInfo, BoxFuture, DeviceInfo, DeviceWatch, Permission, PermissionState, PlatformCaps,
+            PlatformEvent,
+        };
+        type Sequence = Arc<std::sync::Mutex<Vec<&'static str>>>;
+        struct TrackedTap(FakeTap, Sequence, &'static str);
+
+        impl AudioTap for TrackedTap {
+            fn id(&self) -> &TapId {
+                self.0.id()
+            }
+            fn format(&self) -> StreamFormat {
+                self.0.format()
+            }
+            fn format_is_authoritative(&self) -> bool {
+                self.0.format_is_authoritative()
+            }
+            fn start(&mut self, sink: Box<dyn FrameSink>) -> Result<StreamFormat, TapError> {
+                self.1.lock().unwrap().push(self.2);
+                self.0.start(sink)
+            }
+            fn stop(&mut self) -> Result<(), TapError> {
+                self.0.stop()
+            }
+        }
+
+        struct TrackedPlatform(MockPlatform, Sequence);
+        impl AudioPlatform for TrackedPlatform {
+            fn caps(&self) -> PlatformCaps {
+                self.0.caps()
+            }
+            fn permission(&self, p: Permission) -> PermissionState {
+                self.0.permission(p)
+            }
+            fn request_permission(&self, p: Permission) -> BoxFuture<'static, PermissionState> {
+                self.0.request_permission(p)
+            }
+            fn mics(&self) -> Vec<DeviceInfo> {
+                self.0.mics()
+            }
+            fn capturable_apps(&self) -> Vec<AppInfo> {
+                self.0.capturable_apps()
+            }
+            fn events(&self) -> std::sync::mpsc::Receiver<PlatformEvent> {
+                self.0.events()
+            }
+            fn watch_devices(
+                &self,
+                _: Arc<fotw_audio::device_change::DeviceChangeSignal>,
+            ) -> Result<Box<dyn DeviceWatch>, TapError> {
+                self.1.lock().unwrap().push("watch");
+                Ok(Box::new(()))
+            }
+            fn open_system(
+                &self,
+                _: SystemScope,
+                _: FormatRequest,
+            ) -> Result<Box<dyn AudioTap>, TapError> {
+                Ok(Box::new(TrackedTap(
+                    FakeTap::new(TapId::system_default(), recording_edges::FORMAT),
+                    self.1.clone(),
+                    "system",
+                )))
+            }
+            fn open_mic(
+                &self,
+                id: &DeviceId,
+                _: FormatRequest,
+            ) -> Result<Box<dyn AudioTap>, TapError> {
+                Ok(Box::new(TrackedTap(
+                    FakeTap::new(TapId::mic(id.as_str()), recording_edges::FORMAT),
+                    self.1.clone(),
+                    "mic",
+                )))
+            }
+        }
+
+        let events = Sequence::default();
+        let root = tempfile::tempdir().unwrap();
+        let platform = Arc::new(TrackedPlatform(MockPlatform::macos_taps(), events.clone()));
+        run_supervised(
+            root.path(),
+            platform,
+            ManualClock::new(),
+            Transcription::Disabled,
+            Duration::from_millis(15),
+            SessionControl::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*events.lock().unwrap(), ["mic", "watch", "system", "watch"]);
+    }
+
+    #[tokio::test]
     async fn recording_edge_setup_uses_the_original_wall_epoch() {
         struct SetupClock(std::sync::OnceLock<u64>);
         impl Clock for SetupClock {
@@ -5549,15 +5641,15 @@ mod supervised_recovery_tests {
                 }
             }
         }
-        let observe = |leg| {
+        let observers = [0, 1].map(|leg| {
             Arc::new(ObservedFeed {
                 next: std::sync::atomic::AtomicU64::new(0),
                 expected: case.expected_pcm(leg),
-            }) as Arc<dyn PcmFeed>
-        };
+            })
+        });
         let feeds = SttFeeds {
-            system: Some(observe(0)),
-            mic: Some(observe(1)),
+            system: Some(observers[0].clone()),
+            mic: Some(observers[1].clone()),
             ..SttFeeds::default()
         };
         fixture.run(|| {
@@ -5576,6 +5668,29 @@ mod supervised_recovery_tests {
                 Some(sup),
             )
         })?;
+        for (leg, observer) in observers.into_iter().enumerate() {
+            let observed = observer.next.load(Ordering::Relaxed);
+            // When sparse startup padding consumes the live drain budget, the
+            // entire audible suffix belongs to the raw archive.
+            let expected = if case.stop_at == recording_edges::StopAt::DeadlineAnchor {
+                0
+            } else {
+                observer
+                    .expected
+                    .iter()
+                    .position(Option::is_some)
+                    .map_or(0, |ms| {
+                        // Require the entire first admitted ten-millisecond packet.
+                        ((ms + 10).min(observer.expected.len()) * recording_edges::SAMPLES_PER_MS)
+                            as u64
+                    })
+            };
+            if observed < expected {
+                return Err(format!(
+                    "provider feed {leg} lost admitted PCM: {observed} samples, expected at least {expected}"
+                ));
+            }
+        }
         case.check(&dir)
     }
 

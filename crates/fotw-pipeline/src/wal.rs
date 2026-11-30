@@ -433,6 +433,10 @@ pub struct SessionWal {
     capture_end: Option<(u64, u64)>,
     capture_horizon: Option<(u64, u64)>,
     compact_capture_gaps: bool,
+    recovery_pcm: [Option<BufWriter<File>>; 2],
+    capture_storage_warnings: Vec<String>,
+    #[cfg(windows)]
+    sparse: [bool; 2],
     dir: PathBuf,
     manifest: Manifest,
     system: BufWriter<File>,
@@ -576,6 +580,10 @@ impl SessionWal {
             capture_end: None,
             capture_horizon: epoch.map(|epoch| (epoch.host_ns, epoch.host_ns)),
             compact_capture_gaps: false,
+            recovery_pcm: [None, None],
+            capture_storage_warnings: Vec::new(),
+            #[cfg(windows)]
+            sparse: [false; 2],
         };
         // Write the manifest immediately: a session that crashes one second in
         // must still be identifiable as a session.
@@ -598,24 +606,72 @@ impl SessionWal {
 
     /// Append system-audio samples.
     pub fn write_system(&mut self, pcm: &[f32]) -> std::io::Result<()> {
-        write_pcm(&mut self.system, pcm)?;
-        self.samples_written[0] += pcm.len() as u64;
-        self.maybe_sync()
+        self.write_capture_pcm(crate::replay::ReplaySource::System, pcm)
     }
 
     /// Append microphone samples.
     pub fn write_mic(&mut self, pcm: &[f32]) -> std::io::Result<()> {
-        write_pcm(&mut self.mic, pcm)?;
-        self.samples_written[1] += pcm.len() as u64;
+        self.write_capture_pcm(crate::replay::ReplaySource::Mic, pcm)
+    }
+
+    fn write_capture_pcm(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        pcm: &[f32],
+    ) -> std::io::Result<()> {
+        if pcm.is_empty() {
+            return self.maybe_sync();
+        }
+        let index = track_index(source);
+        let count = pcm.len() as u64;
+        let end = self.samples_written[index]
+            .checked_add(count)
+            .ok_or_else(|| std::io::Error::other("track sample count overflow"))?;
+        if let Some(recovery) = self.recovery_pcm[index].as_mut() {
+            recovery.write_all(&self.samples_written[index].to_le_bytes())?;
+            recovery.write_all(&count.to_le_bytes())?;
+            write_pcm(recovery, pcm)?;
+        } else {
+            write_pcm(self.track_writer(source), pcm)?;
+        }
+        self.samples_written[index] = end;
         self.maybe_sync()
     }
 
-    /// Contiguous archive cursor for the track, including buffered writes.
-    pub fn track_samples(&self, source: crate::replay::ReplaySource) -> u64 {
+    fn track_writer(&mut self, source: crate::replay::ReplaySource) -> &mut BufWriter<File> {
         match source {
-            crate::replay::ReplaySource::System => self.samples_written[0],
-            crate::replay::ReplaySource::Mic => self.samples_written[1],
+            crate::replay::ReplaySource::System => &mut self.system,
+            crate::replay::ReplaySource::Mic => &mut self.mic,
         }
+    }
+
+    /// Reasons a track tail was saved separately after a gap extension failed.
+    pub fn capture_storage_warnings(&self) -> &[String] {
+        &self.capture_storage_warnings
+    }
+
+    fn retain_capture_tail(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        error: &std::io::Error,
+    ) -> std::io::Result<()> {
+        let index = track_index(source);
+        let name = RECOVERY_PCM[index];
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(self.dir.join(name))?;
+        self.recovery_pcm[index] = Some(BufWriter::new(file));
+        self.capture_storage_warnings.push(format!(
+            "could not extend {} across a capture gap ({error}); accepted audio is retained in {name}",
+            LEGS[index].0
+        ));
+        Ok(())
+    }
+
+    /// Logical archive cursor for the track, including buffered writes.
+    pub fn track_samples(&self, source: crate::replay::ReplaySource) -> u64 {
+        self.samples_written[track_index(source)]
     }
 
     /// Live output must stay behind a host-clock sample taken before testing Stop.
@@ -806,7 +862,7 @@ impl SessionWal {
         Ok(samples)
     }
 
-    /// Append an accounted silence span without allocating or writing zeros.
+    /// Append an accounted silence span without writing PCM zeros.
     /// A later write overwrites from the new logical cursor.
     pub fn write_sparse_silence(
         &mut self,
@@ -814,11 +870,11 @@ impl SessionWal {
         samples: u64,
     ) -> std::io::Result<()> {
         self.write_silence_tail(source, samples)?;
-        let writer = match source {
-            crate::replay::ReplaySource::System => &mut self.system,
-            crate::replay::ReplaySource::Mic => &mut self.mic,
-        };
-        writer.seek(SeekFrom::End(0))?;
+        if self.recovery_pcm[track_index(source)].is_none()
+            && let Err(error) = self.track_writer(source).seek(SeekFrom::End(0))
+        {
+            self.retain_capture_tail(source, &error)?;
+        }
         Ok(())
     }
 
@@ -829,25 +885,40 @@ impl SessionWal {
         source: crate::replay::ReplaySource,
         samples: u64,
     ) -> std::io::Result<()> {
-        use crate::replay::ReplaySource;
-
         if samples == 0 {
             return Ok(());
         }
-        let (writer, count) = match source {
-            ReplaySource::System => (&mut self.system, &mut self.samples_written[0]),
-            ReplaySource::Mic => (&mut self.mic, &mut self.samples_written[1]),
-        };
-        let new_count = count
+        let index = track_index(source);
+        let new_count = self.samples_written[index]
             .checked_add(samples)
             .ok_or_else(|| std::io::Error::other("track sample count overflow"))?;
-        let file_len = new_count
-            .checked_mul(2)
-            .ok_or_else(|| std::io::Error::other("track byte count overflow"))?;
-        writer.flush()?;
-        writer.get_ref().set_len(file_len)?;
-        *count = new_count;
+        if self.recovery_pcm[index].is_none() {
+            let file_len = new_count
+                .checked_mul(2)
+                .ok_or_else(|| std::io::Error::other("track byte count overflow"))?;
+            self.track_writer(source).flush()?;
+            if let Err(error) = self.extend_capture_file(source, file_len) {
+                self.retain_capture_tail(source, &error)?;
+            }
+        }
+        self.samples_written[index] = new_count;
         Ok(())
+    }
+
+    fn extend_capture_file(
+        &mut self,
+        source: crate::replay::ReplaySource,
+        file_len: u64,
+    ) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            let index = track_index(source);
+            if !self.sparse[index] {
+                set_sparse(self.track_writer(source).get_ref())?;
+                self.sparse[index] = true;
+            }
+        }
+        self.track_writer(source).get_ref().set_len(file_len)
     }
 
     /// Record a missing native span at its location in the archived track.
@@ -934,6 +1005,10 @@ impl SessionWal {
         self.system.get_ref().sync_data()?;
         self.mic.flush()?;
         self.mic.get_ref().sync_data()?;
+        for recovery in self.recovery_pcm.iter_mut().flatten() {
+            recovery.flush()?;
+            recovery.get_ref().sync_data()?;
+        }
         self.stt.flush()?;
         self.stt.get_ref().sync_data()?;
         self.last_sync = Instant::now();
@@ -1087,6 +1162,20 @@ pub fn recover(root: impl AsRef<Path>) -> std::io::Result<Vec<SessionState>> {
 /// writes a separate generation; the manifest atomically selects both tracks.
 pub fn encode_session(dir: impl AsRef<Path>) -> Result<EncodedSession, OpusError> {
     let dir = dir.as_ref();
+    // Promotion may retire the session directory. Preserve a split track
+    // until its recovery records have been merged back into the raw file.
+    for name in RECOVERY_PCM {
+        match std::fs::symlink_metadata(dir.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "capture requires recovery from {name} before encoding"
+                ))
+                .into());
+            }
+        }
+    }
     let _owner = archive_owner(dir)?;
     let mut manifest = read_manifest(dir)?;
 
@@ -1547,6 +1636,40 @@ fn read_jsonl(path: &Path) -> Vec<SttRecord> {
         .collect()
 }
 
+const RECOVERY_PCM: [&str; 2] = ["system.pcm.recovery", "mic.pcm.recovery"];
+
+fn track_index(source: crate::replay::ReplaySource) -> usize {
+    match source {
+        crate::replay::ReplaySource::System => 0,
+        crate::replay::ReplaySource::Mic => 1,
+    }
+}
+
+#[cfg(windows)]
+fn set_sparse(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+    let mut returned = 0;
+    // SAFETY: the file handle is borrowed for this synchronous call. There
+    // are no input or output buffers, and the byte-count pointer is live.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            FSCTL_SET_SPARSE,
+            None,
+            0,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .map_err(|error| std::io::Error::other(error.to_string()))
+}
+
 fn write_pcm(w: &mut BufWriter<File>, pcm: &[f32]) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(pcm.len() * 2);
     for s in pcm {
@@ -1625,5 +1748,104 @@ mod identity_tests {
         let exhausted = reserve_session_dir(&root, || "occupied".into()).unwrap_err();
         assert_eq!(exhausted.kind(), std::io::ErrorKind::AlreadyExists);
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod sparse_drain_tests {
+    use super::*;
+    use crate::replay::ReplaySource;
+
+    #[test]
+    fn review8_failed_extension_keeps_the_packet_at_a_recoverable_offset() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut wal = SessionWal::create(temp.path(), 16_000, 1).unwrap();
+        let dir = wal.dir().to_owned();
+        wal.write_system(&[0.25]).unwrap();
+        // This would require a file beyond the signed file-offset range.
+        let gap = u64::MAX / 4;
+        wal.write_sparse_silence(ReplaySource::System, gap).unwrap();
+        wal.write_system(&[0.75]).unwrap();
+        wal.finalize().unwrap();
+
+        let state = SessionState::read(&dir).unwrap();
+        assert!(state.is_finalized());
+        assert_eq!(
+            std::fs::read(dir.join("system.pcm")).unwrap(),
+            8191i16.to_le_bytes()
+        );
+        let tail = std::fs::read(dir.join("system.pcm.recovery")).unwrap();
+        assert_eq!(tail.len(), 18);
+        assert_eq!(&tail[..8], &(gap + 1).to_le_bytes());
+        assert_eq!(&tail[8..16], &1u64.to_le_bytes());
+        assert_eq!(&tail[16..], &24575i16.to_le_bytes());
+        let error = encode_session(&dir).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires recovery from system.pcm.recovery")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review8_native_sparse_capture_allocates_only_pcm_ranges() {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE;
+        use windows::Win32::System::IO::DeviceIoControl;
+        use windows::Win32::System::Ioctl::{
+            FILE_ALLOCATED_RANGE_BUFFER, FSCTL_QUERY_ALLOCATED_RANGES,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut wal = SessionWal::create(temp.path(), 16_000, 1).unwrap();
+        let dir = wal.dir().to_owned();
+        wal.write_system(&[0.25]).unwrap();
+        let gap: u64 = 16 * 1024 * 1024;
+        wal.write_sparse_silence(ReplaySource::System, gap).unwrap();
+        wal.write_system(&[0.75]).unwrap();
+        wal.finalize().unwrap();
+        let mut file = File::open(dir.join("system.pcm")).unwrap();
+        let meta = file.metadata().unwrap();
+        assert_ne!(meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE.0, 0);
+        assert_eq!(meta.len(), (gap + 2) * 2);
+        file.seek(SeekFrom::Start(gap)).unwrap();
+        let mut silence = [1; 16];
+        file.read_exact(&mut silence).unwrap();
+        assert_eq!(silence, [0; 16]);
+        file.seek(SeekFrom::Start((gap + 1) * 2)).unwrap();
+        let mut pcm = [0; 2];
+        file.read_exact(&mut pcm).unwrap();
+        assert_eq!(pcm, 24575i16.to_le_bytes());
+
+        let query = FILE_ALLOCATED_RANGE_BUFFER {
+            FileOffset: 0,
+            Length: meta.len() as i64,
+        };
+        let mut ranges = [FILE_ALLOCATED_RANGE_BUFFER::default(); 8];
+        let range_size = std::mem::size_of::<FILE_ALLOCATED_RANGE_BUFFER>();
+        let mut returned = 0;
+        // SAFETY: the file handle and both buffers remain valid for this synchronous call.
+        unsafe {
+            DeviceIoControl(
+                HANDLE(file.as_raw_handle()),
+                FSCTL_QUERY_ALLOCATED_RANGES,
+                Some((&raw const query).cast()),
+                range_size as u32,
+                Some(ranges.as_mut_ptr().cast()),
+                std::mem::size_of_val(&ranges) as u32,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .unwrap();
+        let used = returned as usize / range_size;
+        let allocated: i64 = ranges[..used].iter().map(|range| range.Length).sum();
+        assert!(
+            allocated > 0 && allocated < meta.len() as i64 / 4,
+            "{allocated} allocated bytes"
+        );
     }
 }

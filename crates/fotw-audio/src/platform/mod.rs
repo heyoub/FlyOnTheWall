@@ -20,6 +20,8 @@ pub mod linux;
 // The hardware-free half of the Windows backend: compiled into every test
 // build so its decisions are exercised on all three CI platforms.
 #[cfg(any(target_os = "windows", test))]
+mod query;
+#[cfg(any(target_os = "windows", test))]
 mod wasapi_core;
 
 pub use crate::platform::stub::StubPlatform;

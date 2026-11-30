@@ -10,6 +10,13 @@ until reopening is eligible. Session disconnect and capture failures can indepen
 generation even when the endpoint ID stayed the same. An endpoint comparison
 also runs every 30 seconds so a failed or lost notification cannot strand the
 old route. Registration failures appear in the recording diagnostics.
+Meter and enumeration calls each have one helper slot. Each default route
+has two separate slots, so one permanently wedged call leaves a slot for
+later reconciliation of that route. A slot is released only after the
+native call returns or unwinds. Two stuck calls can exhaust a single route,
+and at most six blocked native calls can be retained. A lookup failure retries
+on a shorter interval, and a meter timeout is unknown activity.
+
 An episode allows three
 attempts, at least 15 seconds apart. A sustained ten-second run of packets
 replenishes the budget. Silent packets qualify when the watchdog has no
@@ -89,6 +96,23 @@ drains accepted PCM and waits for admitted callbacks. The amount of pump work
 depends on the queued PCM and marker count. A sparse native gap restarts the
 rate converter at the discontinuity and carries its fractional frame count
 so the next packet keeps its position.
+On Windows each track is marked sparse before its first file-hole extension.
+The ordinary PCM format and offsets stay readable by existing readers. A
+separate offset map for every normal recording would require changes to those
+readers and to replay. The native archive tests the sparse attribute,
+allocated ranges, and playback bytes on a volume that supports sparse files.
+
+If sparse marking, extension, or repositioning fails, the ordinary file
+keeps its valid prefix and the pump preserves later accepted PCM in the
+session's `system.pcm.recovery` or `mic.pcm.recovery` file. Each record
+contains a little-endian 64-bit logical start sample, a little-endian 64-bit
+interleaved sample count, and that many signed little-endian 16-bit samples.
+The manifest still finalizes and records the session clock. Encoding and
+promotion wait for repair so they cannot retire the recovery files. Repair
+places each complete record at twice its logical start sample in the
+corresponding PCM file, using the recorded track format. This fallback
+requires space to store the actual captured audio and metadata.
+
 The live transcription stream ends at its already-delivered prefix when the
 pump enters sparse drain. The archived suffix retains its original offsets
 for recovery or backfill. A live provider that lacks replay can report an
@@ -123,6 +147,13 @@ stopped clock or unreachable call cannot establish packet content or silence.
 
 ## Contracts and qualification
 
+For platforms without endpoint binding, the daemon registers each watcher
+after that leg starts, matching the base startup ordering. Endpoint-bound
+capture can register early because it reconciles endpoint IDs.
+The duplicate silence-span callback was added on this branch and is removed.
+Sinks that accept missing audio get sparse spans through one callback.
+Other sinks retain the bounded PCM fallback.
+
 macOS and Linux keep their existing notification and watchdog behavior unless
 a tap advertises an endpoint ID. Their legacy rings keep counting drops as
 before. Existing format changes still finish and replace the converter.
@@ -148,6 +179,8 @@ accuracy need physical qualification. The hardware checklist is in the
   gap protocol that excludes the samples from replay and backfill remains open
   under issue #121.
 
+- [Marking a file sparse](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_set_sparse)
+- [Querying allocated ranges](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_query_allocated_ranges)
 - [Capture packet positions, flags and HRESULTs](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer)
 - [Timestamp uncertainty and discontinuity flags](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/ne-audioclient-_audclnt_bufferflags)
 - [Endpoint and session notification ordering](https://learn.microsoft.com/en-us/windows/win32/coreaudio/stream-routing-implementation-considerations)

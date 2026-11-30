@@ -172,11 +172,15 @@ impl AudioPlatform for WindowsPlatform {
     }
 
     fn mics(&self) -> Vec<DeviceInfo> {
-        let available = com::on_com_thread(QUERY_TIMEOUT, || {
-            let en = devices::enumerator()?;
-            devices::resolve_mic(&en, &TapId::mic(wasapi_core::DEFAULT_DEVICE))?;
-            Ok(())
-        });
+        let available = com::on_com_thread(
+            super::query::QueryPurpose::Enumeration,
+            QUERY_TIMEOUT,
+            || {
+                let en = devices::enumerator()?;
+                devices::resolve_mic(&en, &TapId::mic(wasapi_core::DEFAULT_DEVICE))?;
+                Ok(())
+            },
+        );
         if available.is_ok() {
             vec![DeviceInfo::new(
                 DeviceId::new(wasapi_core::DEFAULT_DEVICE),
@@ -216,7 +220,11 @@ impl AudioPlatform for WindowsPlatform {
         // Only positive evidence qualifies. Zero can also mean exclusive
         // playback bypassed the software meter, or a quiet render period.
         // The keepalive writes digital zero and contributes no signal.
-        let peak = com::on_com_thread(Duration::from_millis(100), devices::output_peak);
+        let peak = com::on_com_thread(
+            super::query::QueryPurpose::Meter,
+            Duration::from_millis(100),
+            devices::output_peak,
+        );
         if peak.is_ok_and(|value| value.is_finite() && value > 0.0) {
             OutputActivity::Active
         } else {

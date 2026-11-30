@@ -139,9 +139,6 @@ impl FrameSink for LeasedSink {
     fn on_frames(&mut self, pcm: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
         self.sink.on_frames(pcm, ts, flags);
     }
-    fn on_silence_gap(&mut self, samples: u64) -> bool {
-        self.sink.on_silence_gap(samples)
-    }
     fn accepts_missing_audio(&self) -> bool {
         self.sink.accepts_missing_audio()
     }

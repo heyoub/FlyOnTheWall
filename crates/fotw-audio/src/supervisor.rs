@@ -544,6 +544,7 @@ type SinkFn = Box<dyn FnMut() -> Box<dyn FrameSink> + Send>;
 // is kept so delayed polling and retry spacing do not shorten the gap.
 const NO_CALLBACK_FAULT: u64 = u64::MAX;
 // Reconcile even without a listener. Notifications are the fast path.
+const ENDPOINT_RETRY_NS: u64 = 1_000_000_000;
 const ENDPOINT_CHECK_NS: u64 = 30_000_000_000;
 struct FaultObservingSink {
     inner: Box<dyn FrameSink>,
@@ -582,15 +583,6 @@ impl FrameSink for FaultObservingSink {
             self.inner.on_frames(pcm, ts, flags);
         }
     }
-    fn on_silence_gap(&mut self, samples: u64) -> bool {
-        let Some(_admitted) = self.stop.admit_callback() else {
-            return true;
-        };
-        !self.active.load(Ordering::Acquire)
-            || self.fault.load(Ordering::Acquire) != NO_CALLBACK_FAULT
-            || self.inner.on_silence_gap(samples)
-    }
-
     fn on_error(&mut self, error: TapError) {
         if self.is_cancelled() {
             return;
@@ -1493,7 +1485,7 @@ impl CaptureSupervisor {
                 // Preserve any known mismatch. The next eligible poll
                 // checks it again before spending an attempt.
                 if self.desired_endpoint.is_none() {
-                    self.next_endpoint_check_ns = now.saturating_add(ENDPOINT_CHECK_NS);
+                    self.next_endpoint_check_ns = now.saturating_add(ENDPOINT_RETRY_NS);
                 }
                 return None;
             }

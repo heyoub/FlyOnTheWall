@@ -32,6 +32,7 @@ pub enum StopAt {
     DeadlineAnchor,
     DeadlineMarker,
     MidPublish,
+    AtStop,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,6 +82,7 @@ impl Case {
             StopAt::BeforeFirst => 5,
             StopAt::DrainDeadline | StopAt::DeadlineAnchor | StopAt::DeadlineMarker => 30_000,
             StopAt::MidPublish => 30,
+            StopAt::AtStop => 10,
             StopAt::Startup => self.first_ms + self.first_len() + 10,
             StopAt::InsideReopen
             | StopAt::AdmittedDuringReopen
@@ -101,6 +103,7 @@ impl Case {
                 }
             }
             StopAt::MidPublish if leg == 0 => place(&mut expected, 10, 10, 8191),
+            StopAt::AtStop => place(&mut expected, 0, 10, 8191),
             _ => {}
         }
         if !matches!(
@@ -112,6 +115,7 @@ impl Case {
                 | StopAt::DeadlineAnchor
                 | StopAt::DeadlineMarker
                 | StopAt::MidPublish
+                | StopAt::AtStop
         ) {
             if !self.reject_first {
                 place(&mut expected, self.first(), self.first_len(), 8191);
@@ -415,6 +419,22 @@ pub fn begin() {
         f.turns += 1;
         let case = f.case;
         assert!(f.turns <= 48, "edge fixture stuck: {case:?}");
+        if case.stop_at == StopAt::AtStop {
+            f.advance_to(case.stop());
+            if f.turns == 1 {
+                for sink in &f.sinks {
+                    if let Ok(mut slot) = sink.lock()
+                        && let Some(sink) = slot.as_deref_mut()
+                    {
+                        packet(sink, 0, 0, 10, 0.25, false);
+                        packet(sink, 10, case.stop(), 10, 0.75, false);
+                    }
+                }
+            } else {
+                f.request();
+            }
+            return;
+        }
         if case.stop_at == StopAt::MidPublish {
             if f.turns == 1 {
                 let mut sink = f.sinks[0].lock().ok().and_then(|mut slot| slot.take());
@@ -498,6 +518,7 @@ pub fn begin() {
                     | StopAt::DeadlineAnchor
                     | StopAt::DeadlineMarker
                     | StopAt::MidPublish
+                    | StopAt::AtStop
             ) =>
             {
                 f.advance_to(case.reopen());
@@ -595,6 +616,7 @@ impl Case {
             StopAt::DeadlineAnchor,
             StopAt::DeadlineMarker,
             StopAt::MidPublish,
+            StopAt::AtStop,
         ]
         .into_iter()
         .map(move |stop_at| Self {
@@ -609,6 +631,7 @@ impl Case {
                         | StopAt::DeadlineAnchor
                         | StopAt::DeadlineMarker
                         | StopAt::MidPublish
+                        | StopAt::AtStop
                 ),
             ..self
         })

@@ -259,7 +259,11 @@ impl crate::tap::AudioTap for WasapiTap {
 
     fn resolve_default_endpoint(&self) -> Result<Option<DeviceId>, TapError> {
         let (leg, id) = (self.leg.clone(), self.id.clone());
-        super::com::on_com_thread(Duration::from_millis(100), move || {
+        let purpose = match leg {
+            Leg::Mic => super::super::query::QueryPurpose::CaptureRoute,
+            Leg::Loopback => super::super::query::QueryPurpose::RenderRoute,
+        };
+        super::com::on_com_thread(purpose, Duration::from_millis(100), move || {
             let device = leg.resolve(&id)?;
             devices::device_id(&device).map(DeviceId::new).map(Some)
         })

@@ -961,11 +961,6 @@ pub(crate) fn deliver(
         sink.on_missing_audio(mapped.pad_frames.saturating_mul(channels as u64));
         CaptureCounters::add(&c.padded_frames, mapped.pad_frames);
         done = mapped.pad_frames;
-    } else if mapped.pad_frames > 0
-        && sink.on_silence_gap(mapped.pad_frames.saturating_mul(channels as u64))
-    {
-        CaptureCounters::add(&c.padded_frames, mapped.pad_frames);
-        done = mapped.pad_frames;
     }
     while done < mapped.pad_frames {
         let n = (mapped.pad_frames - done).min(chunk_frames) as usize;
@@ -2417,15 +2412,15 @@ mod tests {
             (480, 3_601_010_000_000, Delivery::Outage),
         ] {
             let read = qpc - 10_000_000;
-            // Accept silence by length so a regression never allocates or
-            // materializes the hour of samples during the red run.
+            // Fail on the first padding chunk if the legacy cutoff regresses.
             struct SpanSink<'a>(&'a mut Recorder);
             impl crate::FrameSink for SpanSink<'_> {
                 fn on_frames(&mut self, pcm: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
+                    assert_ne!(
+                        flags, PAD_FLAGS,
+                        "legacy fallback materialized an hour of padding"
+                    );
                     crate::FrameSink::on_frames(self.0, pcm, ts, flags);
-                }
-                fn on_silence_gap(&mut self, _: u64) -> bool {
-                    true
                 }
                 fn on_error(&mut self, _: TapError) {}
             }
@@ -2618,9 +2613,11 @@ mod tests {
             fn on_frames(&mut self, pcm: &[f32], ts: CaptureTimestamp, flags: FrameFlags) {
                 crate::FrameSink::on_frames(&mut self.packets, pcm, ts, flags);
             }
-            fn on_silence_gap(&mut self, samples: u64) -> bool {
-                self.gaps.push((self.packets.calls.len(), samples));
+            fn accepts_missing_audio(&self) -> bool {
                 true
+            }
+            fn on_missing_audio(&mut self, samples: u64) {
+                self.gaps.push((self.packets.calls.len(), samples));
             }
             fn on_error(&mut self, _: TapError) {}
         }
