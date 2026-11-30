@@ -596,3 +596,22 @@ async fn supervised_start_preserves_both_tracks_with_order_sensitive_devices() {
         "the microphone was started after system capture"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_healthy_microphone_can_record_when_system_audio_cannot_open() {
+    let root = tempfile::tempdir().unwrap();
+    let platform =
+        fotw_audio::platform::file::FilePlatform::new(ReplaySpeed::Realtime).with_mic(tone(2.0));
+    let outcome = session::run_supervised(
+        root.path(),
+        Arc::new(platform),
+        Arc::new(fotw_audio::clock::HostClock),
+        Transcription::Disabled,
+        Duration::from_millis(150),
+        SessionControl::new(),
+    )
+    .await
+    .expect("the microphone can record independently of a failed system open");
+    assert!(outcome.mic_buffers.unwrap().total > 0);
+    assert_eq!(outcome.system_buffers.total, 0);
+}
