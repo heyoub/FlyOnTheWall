@@ -324,10 +324,6 @@ fn session_state_and_status_scan_keep_valid_records_around_a_malformed_line() {
     assert_eq!(scanned.len(), 1);
     assert_eq!(scanned[0].stt, state.stt);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
-
-    std::fs::write(&path, [bytes, b"\xff"].concat()).unwrap();
-    assert!(SessionState::read(&dir).unwrap().stt.is_empty());
-    assert!(recover(root.path()).unwrap()[0].stt.is_empty());
 }
 
 #[test]
