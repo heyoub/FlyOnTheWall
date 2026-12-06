@@ -19,7 +19,17 @@ pub(crate) fn mark_objection(dir: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    std::fs::File::open(dir)?.sync_all()
+    sync_directory(dir)
+}
+
+/// Publish a newly created name. The directory fsync is Unix-only, as in the
+/// capture WAL; Windows cannot open a directory this way.
+fn sync_directory(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 pub(crate) fn remove_capture(dir: &Path) -> io::Result<()> {
@@ -70,7 +80,7 @@ impl Preflight {
             .open(dir.join(PREFLIGHT))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        std::fs::File::open(dir)?.sync_all()
+        sync_directory(dir)
     }
 
     pub(crate) fn read(dir: &Path) -> fotw_store::Result<Option<Self>> {
