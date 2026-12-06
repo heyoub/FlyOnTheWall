@@ -699,6 +699,14 @@ async fn an_engine_that_vanishes_mid_pass_is_reported_by_name_not_as_no_engine()
     // Answers the title call and then deletes itself, so Call A's spawn is the
     // first thing to notice it is gone.
     let cli = scripted_cli("vanishing", &["Interconnect Bandwidth"]);
+    // Chain to another batch file so cmd has no reason to reopen the stub
+    // after the cleanup script deletes it.
+    #[cfg(windows)]
+    std::fs::write(
+        cli.dir.join("remove-engine.cmd"),
+        "@echo off\r\ndel \"%~1\"\r\nexit /b %errorlevel%\r\n",
+    )
+    .unwrap();
     let binary = write_stub_engine(
         &cli.dir,
         "#!/bin/sh\n\
@@ -706,7 +714,7 @@ async fn an_engine_that_vanishes_mid_pass_is_reported_by_name_not_as_no_engine()
          d=$(dirname \"$0\")\n\
          cat \"$d/1.json\"\n\
          rm -f \"$0\"\n",
-        "@echo off\nmore >nul\ntype \"%~dp01.json\"\ndel \"%~f0\" & exit /b 0\n",
+        "@echo off\nmore >nul\ntype \"%~dp01.json\"\n\"%~dp0remove-engine.cmd\" \"%~f0\"\n",
     );
     cli_settings(&mut db, &binary);
 
