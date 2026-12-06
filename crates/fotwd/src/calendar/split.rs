@@ -197,7 +197,11 @@ fn stage_audio(
         }
         for (index, (writer, path)) in writers.into_iter().zip(paths).enumerate() {
             let stats = writer.finish().map_err(error)?;
-            let file = std::fs::File::open(&path).map_err(error)?;
+            // Opened for writing: Windows refuses to flush a read-only handle.
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(error)?;
             file.sync_all().map_err(error)?;
             let rel_path: PathBuf = path.strip_prefix(root).map_err(error)?.into();
             output[index].push(NewRecording {
@@ -212,6 +216,8 @@ fn stage_audio(
             });
         }
     }
+    // The directory fsync is Unix-only, as in the capture WAL.
+    #[cfg(unix)]
     std::fs::File::open(staged.path())
         .and_then(|file| file.sync_all())
         .map_err(error)?;
