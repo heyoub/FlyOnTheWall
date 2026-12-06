@@ -55,15 +55,8 @@ impl ReplaySource {
             Self::Mic => "mic.stt-coverage.jsonl",
         })
     }
-    fn lock_coverage(self, dir: &Path) -> io::Result<OwnerLock> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.coverage_path(dir).with_extension("jsonl.lock"))?;
-        file.try_lock().map_err(io::Error::from)?;
-        Ok(OwnerLock(file))
+    fn coverage_lock_path(self, dir: &Path) -> PathBuf {
+        self.coverage_path(dir).with_extension("jsonl.lock")
     }
 
     fn sealed_path(self, dir: &Path) -> PathBuf {
@@ -86,22 +79,43 @@ impl ReplaySource {
         })
     }
 
+    fn lock_path(self, dir: &Path) -> PathBuf {
+        self.path(dir).with_extension("stt16.lock")
+    }
+
     fn lock(self, dir: &Path) -> io::Result<OwnerLock> {
-        let path = self.path(dir).with_extension("stt16.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        // Lock a sidecar, not PCM: on Windows a byte-range lock on PCM would
-        // also prevent independent readers from reading the locked bytes.
-        file.try_lock().map_err(io::Error::from)?;
-        Ok(OwnerLock(file))
+        OwnerLock::acquire(open_sidecar(&self.lock_path(dir))?)
+    }
+
+    fn has_retirement_audio(self, dir: &Path) -> io::Result<bool> {
+        if self.path(dir).try_exists()? {
+            return Ok(true);
+        }
+        if self.completion_path(dir).try_exists()? || self.sealed_path(dir).try_exists()? {
+            return Err(invalid("completion proof has no replay audio"));
+        }
+        Ok(false)
     }
 }
 
+fn open_sidecar(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
 struct OwnerLock(File);
+
+impl OwnerLock {
+    fn acquire(file: File) -> io::Result<Self> {
+        // A byte-range lock on PCM would block independent readers on Windows.
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(Self(file))
+    }
+}
 
 impl Drop for OwnerLock {
     fn drop(&mut self) {
@@ -443,28 +457,45 @@ pub(crate) struct ReplayRetirementGuard {
 pub(crate) fn retirement_guard(
     dir: &Path,
     session_id: &str,
+    #[cfg(windows)] open_alias: impl Fn(&Path) -> io::Result<File>,
 ) -> io::Result<Option<ReplayRetirementGuard>> {
     let mut owners = Vec::new();
+    #[cfg(windows)]
+    let lock = |path: &Path| {
+        // Reserve the ordinary sidecar even for a source that hasn't appeared
+        // yet. An older writer can start that source using this very file.
+        if !path.try_exists()? {
+            drop(open_sidecar(path)?);
+        }
+        OwnerLock::acquire(open_alias(path)?)
+    };
+    #[cfg(not(windows))]
+    let lock = |path: &Path| OwnerLock::acquire(open_sidecar(path)?);
+
     for source in [ReplaySource::System, ReplaySource::Mic] {
-        if !source.path(dir).try_exists()? {
-            if source.completion_path(dir).try_exists()? || source.sealed_path(dir).try_exists()? {
-                return Err(invalid("completion proof has no replay audio"));
-            }
+        #[cfg(not(windows))]
+        if !source.has_retirement_audio(dir)? {
             continue;
         }
-        let owner = match source.lock(dir) {
+        let owner = match lock(&source.lock_path(dir)) {
             Ok(owner) => owner,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(error) => return Err(error),
         };
-        let journal_owner = match source.lock_coverage(dir) {
+        let journal_owner = match lock(&source.coverage_lock_path(dir)) {
             Ok(owner) => owner,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(error) => return Err(error),
         };
-        let reader = ReplayReader::open(dir, session_id, source)?;
-        if !reader.is_complete()? || !reader.is_projected()? {
-            return Ok(None);
+        #[cfg(windows)]
+        let has_audio = source.has_retirement_audio(dir)?;
+        #[cfg(not(windows))]
+        let has_audio = true;
+        if has_audio {
+            let reader = ReplayReader::open(dir, session_id, source)?;
+            if !reader.is_complete()? || !reader.is_projected()? {
+                return Ok(None);
+            }
         }
         owners.push(owner);
         owners.push(journal_owner);

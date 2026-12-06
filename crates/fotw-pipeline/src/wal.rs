@@ -975,10 +975,15 @@ pub(crate) fn verify_retained_pcm(dir: &Path, encoded: &EncodedSession) -> std::
 pub(crate) fn archive_owner(
     dir: &Path,
 ) -> std::io::Result<Option<crate::capture_clock::CaptureOwner>> {
+    archive_owner_with(dir, crate::capture_clock::CaptureOwner::recover)
+}
+
+pub(crate) fn archive_owner_with(
+    dir: &Path,
+    recover: impl FnOnce(&Path) -> std::io::Result<crate::capture_clock::CaptureOwner>,
+) -> std::io::Result<Option<crate::capture_clock::CaptureOwner>> {
     match std::fs::symlink_metadata(dir.join("capture-owner.lock")) {
-        Ok(metadata) if metadata.file_type().is_file() => {
-            crate::capture_clock::CaptureOwner::recover(dir).map(Some)
-        }
+        Ok(metadata) if metadata.file_type().is_file() => recover(dir).map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
         _ => Err(std::io::Error::new(
@@ -1261,7 +1266,7 @@ fn now_ms() -> u64 {
 }
 
 /// A lexicographically sortable, collision-resistant session id.
-fn reserve_session_dir(
+pub(crate) fn reserve_session_dir(
     root: &Path,
     mut next_id: impl FnMut() -> String,
 ) -> std::io::Result<(String, PathBuf)> {
@@ -1281,7 +1286,7 @@ fn reserve_session_dir(
     ))
 }
 
-fn session_id() -> String {
+pub(crate) fn session_id() -> String {
     static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // The counter prevents same-process/same-clock collisions. Atomic directory

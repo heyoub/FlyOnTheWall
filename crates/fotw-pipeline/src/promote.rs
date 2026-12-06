@@ -386,7 +386,97 @@ fn retire_verified(
     root: &Path,
     indexed: Option<&Promotion>,
 ) -> Result<u64, PromoteError> {
-    let capture_owner = wal::archive_owner(dir).map_err(|error| {
+    let (retired, freed) = prepare_retirement(dir, root, indexed)?.rename()?;
+    std::fs::remove_dir_all(&retired).map_err(io("removing the retired session", &retired))?;
+    Ok(freed)
+}
+
+struct VerifiedRetirement<'a> {
+    dir: &'a Path,
+    _replay_guard: crate::replay::ReplayRetirementGuard,
+    _capture_owner: Option<crate::capture_clock::CaptureOwner>,
+    #[cfg(windows)]
+    _aliases: RetirementLockAliases,
+}
+
+impl VerifiedRetirement<'_> {
+    fn rename(self) -> Result<(PathBuf, u64), PromoteError> {
+        let freed = dir_bytes(self.dir);
+        // Rename first: a partial recursive removal could leave a directory
+        // with no manifest, which a later scan cannot distinguish from a live session.
+        let retired = sibling(self.dir, RETIRED_SUFFIX);
+        std::fs::rename(self.dir, &retired)
+            .map_err(io("retiring the session directory", self.dir))?;
+        // The original path is gone. Close the guards before unlinking.
+        drop(self);
+        Ok((retired, freed))
+    }
+}
+
+#[cfg(windows)]
+struct RetirementLockAliases(PathBuf);
+
+#[cfg(windows)]
+impl RetirementLockAliases {
+    fn new(dir: &Path) -> std::io::Result<Self> {
+        let parent = dir
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        // A private sibling stays on the same volume. The existing retired
+        // sweep can safely remove these disposable names after a crash.
+        let (_, path) = wal::reserve_session_dir(parent, || {
+            format!(".locks-{}{RETIRED_SUFFIX}", wal::session_id())
+        })?;
+        Ok(Self(path))
+    }
+
+    fn open(&self, original: &Path) -> std::io::Result<File> {
+        if !std::fs::symlink_metadata(original)?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "retirement lock must be an ordinary file",
+            ));
+        }
+        let name = original
+            .file_name()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let alias = self.0.join(name);
+        // A handle opened through this name locks the original file, including
+        // for older processes, without opening a handle beneath the session.
+        std::fs::hard_link(original, &alias)?;
+        File::options().read(true).write(true).open(alias)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RetirementLockAliases {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn prepare_retirement<'a>(
+    dir: &'a Path,
+    root: &Path,
+    indexed: Option<&Promotion>,
+) -> Result<VerifiedRetirement<'a>, PromoteError> {
+    #[cfg(windows)]
+    if !dir.is_dir() {
+        return Err(PromoteError::NoSession {
+            dir: dir.to_owned(),
+        });
+    }
+    #[cfg(windows)]
+    let aliases =
+        RetirementLockAliases::new(dir).map_err(io("staging retirement locks for", dir))?;
+    #[cfg(windows)]
+    let capture_owner = wal::archive_owner_with(dir, |dir| {
+        crate::capture_clock::CaptureOwner::recover_with(dir, |path| aliases.open(path))
+    });
+    #[cfg(not(windows))]
+    let capture_owner = wal::archive_owner(dir);
+    let capture_owner = capture_owner.map_err(|error| {
         if error.kind() == std::io::ErrorKind::WouldBlock {
             PromoteError::PendingTranscription {
                 dir: dir.to_owned(),
@@ -398,28 +488,28 @@ fn retire_verified(
     })?;
     let manifest = verify_stamped_audio(dir, root, indexed)?;
 
-    let replay_guard = crate::replay::retirement_guard(dir, &manifest.id)
-        .map_err(|error| PromoteError::PendingTranscription {
-            dir: dir.to_owned(),
-            reason: error.to_string(),
-        })?
-        .ok_or_else(|| PromoteError::PendingTranscription {
-            dir: dir.to_owned(),
-            reason: "transcription is pending or a source is still open".into(),
-        })?;
+    let replay_guard = crate::replay::retirement_guard(
+        dir,
+        &manifest.id,
+        #[cfg(windows)]
+        |path| aliases.open(path),
+    )
+    .map_err(|error| PromoteError::PendingTranscription {
+        dir: dir.to_owned(),
+        reason: error.to_string(),
+    })?
+    .ok_or_else(|| PromoteError::PendingTranscription {
+        dir: dir.to_owned(),
+        reason: "transcription is pending or a source is still open".into(),
+    })?;
 
-    let freed = dir_bytes(dir);
-    // Rename first: `remove_dir_all` can die half-way and leave a directory
-    // that no longer has a manifest to identify itself with, which a later
-    // scan cannot tell from a live session. A rename cannot.
-    let retired = sibling(dir, RETIRED_SUFFIX);
-    std::fs::rename(dir, &retired).map_err(io("retiring the session directory", dir))?;
-    // The original path is now gone, so a new writer cannot resume there.
-    // Release handles before unlinking for platforms that defer open-file deletion.
-    drop(replay_guard);
-    drop(capture_owner);
-    std::fs::remove_dir_all(&retired).map_err(io("removing the retired session", &retired))?;
-    Ok(freed)
+    Ok(VerifiedRetirement {
+        dir,
+        _replay_guard: replay_guard,
+        _capture_owner: capture_owner,
+        #[cfg(windows)]
+        _aliases: aliases,
+    })
 }
 
 /// Verify the exact publication and its retained audio before indexing it.
@@ -864,5 +954,122 @@ mod tests {
             media_rel_dir(1_767_225_600_000, "m").to_string_lossy(),
             "media/2026/01/m"
         );
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    fn publish_fixture(root: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let mut wal = wal::SessionWal::create(root.join("sessions"), 16_000, 1)?;
+        wal.write_system(&[0.25; 1_600])?;
+        wal.write_mic(&[0.5; 1_600])?;
+        let dir = wal.finalize()?;
+        claim(&dir, "verified", 1_786_579_200_000)?;
+        publish_stamped(&dir, root, "verified")?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn verified_retirement_excludes_capture_recovery_until_the_rename()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let dir = publish_fixture(root.path())?;
+        let retirement = prepare_retirement(&dir, root.path(), None)?;
+
+        assert!(matches!(
+            crate::capture_clock::CaptureOwner::recover(&dir),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(matches!(
+            prepare_retirement(&dir, root.path(), None),
+            Err(PromoteError::PendingTranscription { .. })
+        ));
+        let (retired, _) = retirement.rename()?;
+        assert!(!dir.exists());
+        assert!(retired.join("capture-owner.lock").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_removes_the_session_left_after_a_verified_rename()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let dir = publish_fixture(root.path())?;
+        let sessions = root.path().join("sessions");
+
+        let (retired, _) = prepare_retirement(&dir, root.path(), None)?.rename()?;
+        // Leave the same state as an interruption before recursive removal.
+        std::fs::remove_file(retired.join("manifest.json"))?;
+        assert!(retired.join("system.pcm").is_file());
+        assert!(resume(&sessions, root.path()).is_empty());
+        assert!(!retired.exists());
+        assert!(
+            root.path()
+                .join(media_rel_dir(1_786_579_200_000, "verified"))
+                .join("system.opus")
+                .is_file()
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_retirement_respects_legacy_replay_locks_even_without_capture_ownership()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let dir = publish_fixture(root.path())?;
+        let capture_lock = dir.join("capture-owner.lock");
+        std::fs::remove_file(&capture_lock)?;
+        let system_lock = File::create(dir.join("system.stt16.lock"))?;
+        system_lock.try_lock()?;
+        assert!(matches!(
+            prepare_retirement(&dir, root.path(), None),
+            Err(PromoteError::PendingTranscription { .. })
+        ));
+        assert!(dir.join("system.pcm").is_file());
+        assert!(!capture_lock.exists());
+        drop(system_lock);
+        retire(&dir, root.path())?;
+        assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sweeping_lock_aliases_preserves_exclusion_at_the_original_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let dir = publish_fixture(root.path())?;
+        let retirement = prepare_retirement(&dir, root.path(), None)?;
+        let aliases = retirement._aliases.0.clone();
+        let sessions = root.path().join("sessions");
+        assert!(aliases.is_dir());
+        sweep_retired(&sessions);
+        assert!(!aliases.exists());
+
+        // Old writers use the original path, even for a replay source that
+        // had never started. All five names still address the locked files.
+        for sidecar in [
+            "capture-owner.lock",
+            "system.stt16.lock",
+            "mic.stt16.lock",
+            "system.stt-coverage.jsonl.lock",
+            "mic.stt-coverage.jsonl.lock",
+        ] {
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .open(dir.join(sidecar))?;
+            assert!(matches!(
+                file.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+        }
+        let (retired, _) = retirement.rename()?;
+        assert!(retired.is_dir());
+        assert!(!dir.exists());
+        Ok(())
     }
 }

@@ -93,12 +93,20 @@ impl CaptureOwner {
     }
     /// Acquire an existing writer's lease; never manufacture proof for legacy WALs.
     pub fn recover(dir: &Path) -> io::Result<Self> {
+        Self::recover_with(dir, |path| {
+            OpenOptions::new().read(true).write(true).open(path)
+        })
+    }
+    pub(crate) fn recover_with(
+        dir: &Path,
+        open_lock: impl FnOnce(&Path) -> io::Result<File>,
+    ) -> io::Result<Self> {
         if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
             return Err(invalid("capture directory is not an ordinary directory"));
         }
         let path = dir.join("capture-owner.lock");
         ordinary(&path)?;
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let file = open_lock(&path)?;
         file.try_lock().map_err(io::Error::from)?;
         Ok(Self {
             file,
