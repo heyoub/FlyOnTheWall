@@ -64,27 +64,18 @@ pub fn skip_if_engine_live() {
 /// Make the script a test just wrote executable, safely under parallel tests.
 ///
 /// On Linux, `execve` of a file fails with `ETXTBSY` ("Text file busy") while
-/// any process holds it open for writing. A test thread that forks a child
-/// while another thread is still writing its script hands that child the
-/// open write descriptor, and the second thread's spawn then fails at random
-/// (seen in CI on `cli_runner`). So the file that will be executed is never
-/// written by this process: it is moved aside and copied back by `cp`, a
-/// separate process whose descriptors no test thread can inherit.
+/// any process holds it open for writing. Copy to a fresh file and
+/// close it before publishing it at the executable path. This keeps the
+/// executable separate from the file the test originally opened for writing.
 ///
 /// # Panics
-/// The file cannot be moved, copied or made executable. Test code only.
+/// The file cannot be copied, made executable or published. Test code only.
 #[cfg(unix)]
 pub fn make_executable(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt as _;
     let staged = path.with_extension("fotw-staged");
-    std::fs::rename(path, &staged).expect("stage the script");
-    let copied = std::process::Command::new("cp")
-        .arg(&staged)
-        .arg(path)
-        .status()
-        .expect("run cp");
-    assert!(copied.success(), "cp failed for {}", path.display());
-    std::fs::remove_file(&staged).expect("remove the staged script");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    std::fs::copy(path, &staged).expect("copy the script");
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
         .expect("make the script executable");
+    std::fs::rename(&staged, path).expect("publish the executable");
 }

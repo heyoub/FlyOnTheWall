@@ -54,17 +54,28 @@ fn cli_settings(db: &mut Db, binary: &str) {
         .unwrap();
 }
 
+fn write_stub_engine(dir: &std::path::Path, shell: &str, batch: &str) -> String {
+    let bin = dir.join(STUB_ENGINE_NAME);
+    let (bin, script) = if cfg!(windows) {
+        (bin.with_extension("cmd"), batch.replace('\n', "\r\n"))
+    } else {
+        (bin, shell.to_owned())
+    };
+    std::fs::write(&bin, script).unwrap();
+    #[cfg(unix)]
+    fotwd::testing::make_executable(&bin);
+    bin.to_string_lossy().into_owned()
+}
+
 fn failing_cli(name: &str) -> String {
     let dir = std::env::temp_dir().join(format!("fotw-enrich-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let bin = dir.join(STUB_ENGINE_NAME);
-    std::fs::write(&bin, "#!/bin/sh\necho 'usage limit reached' >&2\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        fotwd::testing::make_executable(&bin);
-    }
-    bin.to_string_lossy().into_owned()
+    write_stub_engine(
+        &dir,
+        "#!/bin/sh\necho 'usage limit reached' >&2\nexit 1\n",
+        "@echo off\necho usage limit reached 1>&2\nexit /b 1\n",
+    )
 }
 
 /// No engine: the meeting still stops being an epoch number. Nothing leaves
@@ -293,6 +304,29 @@ const PROSE: &str = "## Notes\n\nThe interconnect bandwidth question is settled.
 const EXTRACTION: &str =
     r#"{"action_items":[],"decisions":[],"open_questions":[],"follow_ups":[],"topics":[]}"#;
 
+// The runner writes the prompt before waiting for the reply. Drain it to EOF
+// and print the reply file verbatim so cmd never parses any of the JSON.
+const WINDOWS_COUNTED_CLI: &str = r#"@echo off
+setlocal
+more >nul
+set "n=0"
+if exist "%~dp0n" set /p n=<"%~dp0n"
+set /a n+=1 >nul
+>"%~dp0n" echo %n%
+if exist "%~dp0park%n%" (
+    type nul >"%~dp0ready%n%"
+    set "FOTW_STUB_GATE=%~dp0gate%n%"
+    powershell.exe -NoProfile -NonInteractive -Command "$deadline = [DateTime]::UtcNow.AddSeconds(30); while (-not [IO.File]::Exists($env:FOTW_STUB_GATE)) { if ([DateTime]::UtcNow -ge $deadline) { exit 1 }; Start-Sleep -Milliseconds 20 }"
+    if errorlevel 1 exit /b 1
+)
+if exist "%~dp0%n%.json" (
+    type "%~dp0%n%.json"
+    exit /b 0
+)
+echo usage limit reached 1>&2
+exit /b 1
+"#;
+
 /// A stub CLI that answers `replies` in order and refuses a fourth question.
 ///
 /// The binary is named [`STUB_ENGINE_NAME`], never `claude`: `resolve_binary`
@@ -307,9 +341,8 @@ fn scripted_cli(name: &str, replies: &[&str]) -> ScriptedCli {
         std::fs::write(dir.join(format!("{}.json", i + 1)), envelope(reply)).unwrap();
     }
 
-    let bin = dir.join(STUB_ENGINE_NAME);
-    std::fs::write(
-        &bin,
+    let binary = write_stub_engine(
+        &dir,
         "#!/bin/sh\n\
          cat > /dev/null\n\
          d=$(dirname \"$0\")\n\
@@ -318,13 +351,8 @@ fn scripted_cli(name: &str, replies: &[&str]) -> ScriptedCli {
          echo \"$n\" > \"$d/n\"\n\
          if [ -f \"$d/$n.json\" ]; then cat \"$d/$n.json\"; else\n\
            echo \"the script ran out of answers at call $n\" >&2; exit 1; fi\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        fotwd::testing::make_executable(&bin);
-    }
-    let binary = bin.to_string_lossy().into_owned();
+        WINDOWS_COUNTED_CLI,
+    );
     ScriptedCli { dir, binary }
 }
 
@@ -671,20 +699,16 @@ async fn an_engine_that_vanishes_mid_pass_is_reported_by_name_not_as_no_engine()
     // Answers the title call and then deletes itself, so Call A's spawn is the
     // first thing to notice it is gone.
     let cli = scripted_cli("vanishing", &["Interconnect Bandwidth"]);
-    std::fs::write(
-        &cli.binary,
+    let binary = write_stub_engine(
+        &cli.dir,
         "#!/bin/sh\n\
          cat > /dev/null\n\
          d=$(dirname \"$0\")\n\
          cat \"$d/1.json\"\n\
          rm -f \"$0\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        fotwd::testing::make_executable(std::path::Path::new(&cli.binary));
-    }
-    cli_settings(&mut db, &cli.binary);
+        "@echo off\nmore >nul\ntype \"%~dp01.json\"\ndel \"%~f0\" & exit /b 0\n",
+    );
+    cli_settings(&mut db, &binary);
 
     let report = enrich_meeting_with(&mut db, &InMemoryKeyStore::new(), &meeting).await;
 
@@ -1352,7 +1376,7 @@ async fn a_local_fallback_cannot_undo_a_rename_during_credential_resolution() {
 // once — so the status write has to be decided by which pass is newest, not
 // by which one finished last.
 //
-// The overlaps are built deterministically with FIFOs, never sleeps: a parked
+// The overlaps use FIFOs on Unix and file markers on Windows. A parked
 // engine invocation announces itself on `ready<n>` and blocks on `gate<n>`,
 // and the test decides when each one may answer.
 
@@ -1370,9 +1394,8 @@ impl GatedCli {
     fn new(root: &std::path::Path) -> Self {
         let dir = root.join("engine");
         std::fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join(STUB_ENGINE_NAME);
-        std::fs::write(
-            &bin,
+        let binary = write_stub_engine(
+            &dir,
             "#!/bin/sh\n\
              cat > /dev/null\n\
              d=$(dirname \"$0\")\n\
@@ -1385,13 +1408,8 @@ impl GatedCli {
              fi\n\
              if [ -f \"$d/$n.json\" ]; then cat \"$d/$n.json\"; else\n\
                echo 'usage limit reached' >&2; exit 1; fi\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            fotwd::testing::make_executable(&bin);
-        }
-        let binary = bin.to_string_lossy().into_owned();
+            WINDOWS_COUNTED_CLI,
+        );
         Self { dir, binary }
     }
 
@@ -1402,6 +1420,10 @@ impl GatedCli {
 
     /// Invocation `n` waits for [`release`](Self::release) before answering.
     fn park(&self, n: usize) {
+        #[cfg(windows)]
+        std::fs::File::create(self.dir.join(format!("park{n}"))).unwrap();
+
+        #[cfg(unix)]
         for fifo in [format!("ready{n}"), format!("gate{n}")] {
             let status = std::process::Command::new("mkfifo")
                 .arg(self.dir.join(&fifo))
@@ -1414,23 +1436,44 @@ impl GatedCli {
     /// Resolves once invocation `n` is running and parked.
     async fn ready(&self, n: usize) {
         let path = self.dir.join(format!("ready{n}"));
+        #[cfg(windows)]
+        {
+            use std::time::Duration;
+
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !path.is_file() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the engine did not reach its gate");
+        }
+
+        #[cfg(unix)]
         tokio::task::spawn_blocking(move || std::fs::read_to_string(path).unwrap())
             .await
             .unwrap();
     }
 
-    /// Let invocation `n` answer. Opened read-write so this never blocks,
-    /// whether or not the parked reader has reached its end yet; the handle
-    /// is returned so the bytes stay in the pipe until the caller drops it.
+    /// Let the invocation answer. On Unix, open the FIFO read-write so this
+    /// never blocks, and keep the handle alive so the bytes stay in the pipe.
     fn release(&self, n: usize) -> std::fs::File {
-        use std::io::Write;
-        let mut gate = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(self.dir.join(format!("gate{n}")))
-            .unwrap();
-        gate.write_all(b"go\n").unwrap();
-        gate
+        #[cfg(windows)]
+        {
+            std::fs::File::create(self.dir.join(format!("gate{n}"))).unwrap()
+        }
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            let mut gate = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(self.dir.join(format!("gate{n}")))
+                .unwrap();
+            gate.write_all(b"go\n").unwrap();
+            gate
+        }
     }
 }
 
