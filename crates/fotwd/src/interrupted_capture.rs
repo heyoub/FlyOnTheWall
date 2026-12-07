@@ -9,6 +9,7 @@ use crate::failover::coverage::CoverageJournal;
 use fotw_pipeline::{
     capture_clock::{CaptureOwner, CaptureSnapshot},
     replay::{ReplayReader, ReplaySource, ReplayWriter},
+    session_lock::{self, SessionLock, SessionLockName},
 };
 use fotw_stt::Source;
 use std::{
@@ -27,28 +28,22 @@ pub(crate) struct StoppedCapture {
     // Hold every lease until the database projection has returned.
     _audio: Vec<ReplayWriter>,
     _journals: Vec<CoverageJournal>,
-    _retained: Vec<RetainedLease>,
+    _retained: Vec<SessionLock>,
     // Struct fields drop in order: release the outer lease last.
     _capture: CaptureOwner,
 }
-struct RetainedLease(std::fs::File);
 pub(crate) struct ProjectionLeases {
-    _leases: Vec<RetainedLease>,
+    _leases: Vec<SessionLock>,
 }
 pub(crate) fn projection_leases(dir: &Path, session: &str) -> io::Result<ProjectionLeases> {
     Ok(ProjectionLeases {
         _leases: retained_sources(dir, session)?,
     })
 }
-impl Drop for RetainedLease {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
 
 // Indexing must not repair/truncate a replay or journal. Acquire their same
 // sidecar leases and validate read-only while retaining the outer capture lease.
-fn retained_sources(dir: &Path, session: &str) -> io::Result<Vec<RetainedLease>> {
+fn retained_sources(dir: &Path, session: &str) -> io::Result<Vec<SessionLock>> {
     let mut leases = Vec::new();
     for (name, source, replay) in [
         ("system", Source::System, ReplaySource::System),
@@ -65,17 +60,20 @@ fn retained_sources(dir: &Path, session: &str) -> io::Result<Vec<RetainedLease>>
         ] {
             optional_ordinary(&dir.join(format!("{name}.{suffix}")))?;
         }
-        for suffix in ["stt16.lock", "stt-coverage.jsonl.lock"] {
-            let path = dir.join(format!("{name}.{suffix}"));
-            optional_ordinary(&path)?;
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?;
-            file.try_lock().map_err(io::Error::from)?;
-            leases.push(RetainedLease(file));
+        for lock in [
+            SessionLockName::Canonical(replay),
+            SessionLockName::Coverage(replay),
+        ] {
+            optional_ordinary(&session_lock::path(dir, lock)?)?;
+            leases.push(session_lock::try_lock(
+                dir,
+                lock,
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false),
+            )?);
         }
         if present(&dir.join(format!("{name}.stt16")))? {
             let mut reader = ReplayReader::open(dir, session, replay)?;
@@ -174,14 +172,14 @@ fn boundaries(dir: &Path, proof: &CaptureSnapshot) -> io::Result<Vec<Boundary>> 
         }
         ordinary(&journal)?;
         ordinary(&dir.join(format!("{name}.stt16")))?;
-        for suffix in [
-            "stt16.lock",
-            "stt-coverage.jsonl.lock",
-            "stt-sealed.json",
-            "stt-complete.json",
-            "stt-projected.json",
-        ] {
+        for suffix in ["stt-sealed.json", "stt-complete.json", "stt-projected.json"] {
             optional_ordinary(&dir.join(format!("{name}.{suffix}")))?;
+        }
+        for lock in [
+            SessionLockName::Canonical(replay),
+            SessionLockName::Coverage(replay),
+        ] {
+            optional_ordinary(&session_lock::path(dir, lock)?)?;
         }
         let raw_samples = match format {
             Some(f)

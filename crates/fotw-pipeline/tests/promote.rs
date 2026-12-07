@@ -754,10 +754,17 @@ fn journal_growth_or_a_live_journal_owner_invalidates_retirement_even_after_proj
         "new journal metadata must be projected before retirement"
     );
     acknowledge_projection(&dir, &id, ReplaySource::System, 32_000);
+    let journal_lock = fotw_pipeline::session_lock::path(
+        &dir,
+        fotw_pipeline::session_lock::SessionLockName::Coverage(ReplaySource::System),
+    )
+    .unwrap();
     let owner = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(journal.with_extension("jsonl.lock"))
+        .create(true)
+        .truncate(false)
+        .open(journal_lock)
         .unwrap();
     owner.try_lock().unwrap();
     promote::promote(&dir, &root).unwrap();

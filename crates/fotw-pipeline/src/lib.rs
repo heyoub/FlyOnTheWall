@@ -21,6 +21,7 @@ pub mod resample;
 pub mod retention;
 pub mod ring;
 pub mod rt;
+pub mod session_lock;
 pub mod wal;
 
 // NOTE: deliberately no `#[cfg(test)] #[global_allocator]` here. It would

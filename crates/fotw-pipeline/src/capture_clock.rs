@@ -1,4 +1,5 @@
 //! Durable capture-clock evidence, independent of transcription and native Stop.
+use crate::session_lock::{self, SessionLock, SessionLockName};
 use crate::wal::TrackFormat;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -61,13 +62,8 @@ impl CaptureSnapshot {
 /// Exclusive recording/recovery ownership. A timeout cannot revoke this lease.
 #[derive(Debug)]
 pub struct CaptureOwner {
-    file: File,
+    _lock: SessionLock,
     dir: PathBuf,
-}
-impl Drop for CaptureOwner {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -80,14 +76,8 @@ fn ordinary(path: &Path) -> io::Result<()> {
 }
 impl CaptureOwner {
     pub(crate) fn create(dir: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(dir.join("capture-owner.lock"))?;
-        file.try_lock().map_err(io::Error::from)?;
         Ok(Self {
-            file,
+            _lock: session_lock::create_marked(dir, SessionLockName::CaptureOwner)?,
             dir: dir.to_owned(),
         })
     }
@@ -96,12 +86,16 @@ impl CaptureOwner {
         if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
             return Err(invalid("capture directory is not an ordinary directory"));
         }
-        let path = dir.join("capture-owner.lock");
-        ordinary(&path)?;
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
-        file.try_lock().map_err(io::Error::from)?;
+        // The marker inside the folder is the proof, on every platform; the
+        // lock itself may be kept elsewhere (see `session_lock`).
+        ordinary(&dir.join(SessionLockName::CaptureOwner.file_name()))?;
+        let lock = session_lock::try_lock(
+            dir,
+            SessionLockName::CaptureOwner,
+            OpenOptions::new().read(true).write(true),
+        )?;
         Ok(Self {
-            file,
+            _lock: lock,
             dir: dir.to_owned(),
         })
     }
@@ -207,5 +201,81 @@ impl CaptureOwner {
         #[cfg(unix)]
         File::open(&self.dir)?.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+    use crate::wal::{SessionWal, archive_owner};
+
+    #[test]
+    fn a_new_capture_marks_its_folder_and_holds_ownership_until_released() {
+        let root = tempfile::tempdir().unwrap();
+        let wal = SessionWal::create(root.path(), 16_000, 1).unwrap();
+        let dir = wal.dir().to_owned();
+        // Every platform reads this marker as "a capture-clock writer made this".
+        let marker = std::fs::symlink_metadata(dir.join("capture-owner.lock")).unwrap();
+        assert!(marker.file_type().is_file());
+        assert_eq!(
+            archive_owner(&dir).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(wal);
+        assert!(archive_owner(&dir).unwrap().is_some());
+        assert!(dir.join("capture-owner.lock").is_file());
+    }
+
+    #[test]
+    fn a_capture_without_its_marker_is_legacy() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = SessionWal::create(root.path(), 16_000, 1)
+            .unwrap()
+            .finalize()
+            .unwrap();
+        std::fs::remove_file(dir.join("capture-owner.lock")).unwrap();
+        assert!(archive_owner(&dir).unwrap().is_none());
+        let error = CaptureOwner::recover(&dir).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!dir.join("capture-owner.lock").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_file_left_beside_the_folder_never_marks_a_capture() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = SessionWal::create(root.path(), 16_000, 1)
+            .unwrap()
+            .finalize()
+            .unwrap();
+        std::fs::remove_file(dir.join("capture-owner.lock")).unwrap();
+        // What a process that died holding the capture lock leaves behind.
+        let leftover = session_lock::path(&dir, SessionLockName::CaptureOwner).unwrap();
+        std::fs::write(&leftover, b"").unwrap();
+        assert!(archive_owner(&dir).unwrap().is_none());
+        assert!(CaptureOwner::recover(&dir).is_err());
+        assert!(leftover.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_never_holds_the_marker_open() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = SessionWal::create(root.path(), 16_000, 1)
+            .unwrap()
+            .finalize()
+            .unwrap();
+        let owner = CaptureOwner::recover(&dir).unwrap();
+        // The folder renames while its capture is owned, marker and all.
+        let moved = root.path().join("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        assert!(moved.join("capture-owner.lock").is_file());
+        drop(owner);
+        // The released lock took its own file with it.
+        let left: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(left, [moved]);
     }
 }

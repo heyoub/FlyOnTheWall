@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::session_lock::{self, SessionLock, SessionLockName};
+
 const MAGIC: &[u8; 8] = b"FOTWRPL1";
 const MAX_HEADER_BYTES: usize = 4096;
 const SAMPLE_RATE: u32 = 16_000;
@@ -56,14 +58,15 @@ impl ReplaySource {
         })
     }
     fn lock_coverage(self, dir: &Path) -> io::Result<OwnerLock> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.coverage_path(dir).with_extension("jsonl.lock"))?;
-        file.try_lock().map_err(io::Error::from)?;
-        Ok(OwnerLock(file))
+        session_lock::try_lock(
+            dir,
+            SessionLockName::Coverage(self),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        )
     }
 
     fn sealed_path(self, dir: &Path) -> PathBuf {
@@ -87,30 +90,21 @@ impl ReplaySource {
     }
 
     fn lock(self, dir: &Path) -> io::Result<OwnerLock> {
-        let path = self.path(dir).with_extension("stt16.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
         // Lock a sidecar, not PCM: on Windows a byte-range lock on PCM would
         // also prevent independent readers from reading the locked bytes.
-        file.try_lock().map_err(io::Error::from)?;
-        Ok(OwnerLock(file))
+        session_lock::try_lock(
+            dir,
+            SessionLockName::Canonical(self),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        )
     }
 }
 
-struct OwnerLock(File);
-
-impl Drop for OwnerLock {
-    fn drop(&mut self) {
-        // A process spawn may briefly inherit this open file description
-        // before exec closes CLOEXEC descriptors. Closing our copy alone can
-        // leave flock held by that copy; explicitly release logical ownership.
-        let _ = self.0.unlock();
-    }
-}
+type OwnerLock = SessionLock;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1197,7 +1191,7 @@ mod owner_release_tests {
         let writer = ReplayWriter::create(&dir, "fixture", ReplaySource::System, 0).unwrap();
         // A concurrent process spawn can inherit the open file description
         // until exec closes CLOEXEC descriptors. dup models that deterministically.
-        let inherited = writer._owner.0.try_clone().unwrap();
+        let inherited = writer._owner.file().try_clone().unwrap();
         drop(writer);
         let resumed = ReplayWriter::resume(&dir, "fixture", ReplaySource::System);
         assert!(

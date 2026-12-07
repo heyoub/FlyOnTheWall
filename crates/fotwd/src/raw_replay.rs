@@ -3,6 +3,7 @@ use fotw_pipeline::{
     capture_clock::CaptureSnapshot,
     replay::{ReconstructionOwner, ReplayReader, ReplaySource, ReplayWriter},
     resample::{ArchiveConverter, Downmixer},
+    session_lock::{self, SessionLockName},
     wal::TrackFormat,
 };
 use serde::{Deserialize, Serialize};
@@ -187,12 +188,6 @@ pub(crate) fn save_plan(
     }
     result
 }
-struct Lease(File);
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
 struct Candidate {
     writer: ReconstructionOwner,
     reader: ReplayReader,
@@ -228,33 +223,40 @@ pub(crate) fn repair(dir: &Path, proof: &CaptureSnapshot, stop: &AtomicBool) -> 
     let mut retained_writers = Vec::new();
     for source in [ReplaySource::System, ReplaySource::Mic] {
         let prefix = name(source);
+        let mut paths = Vec::new();
         for suffix in [
             "stt16",
             "stt-raw-plan.json",
             "stt-coverage.jsonl",
-            "stt16.lock",
-            "stt-coverage.jsonl.lock",
             "stt-sealed.json",
             "stt-complete.json",
             "stt-projected.json",
             "stt-prefix-projected.json",
         ] {
-            let path = dir.join(format!("{prefix}.{suffix}"));
+            paths.push(dir.join(format!("{prefix}.{suffix}")));
+        }
+        for lock in [
+            SessionLockName::Canonical(source),
+            SessionLockName::Coverage(source),
+        ] {
+            paths.push(session_lock::path(dir, lock)?);
+        }
+        for path in paths {
             match std::fs::symlink_metadata(&path) {
                 Ok(_) => ordinary(&path)?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
-        let path = dir.join(format!("{prefix}.stt-coverage.jsonl.lock"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        file.try_lock().map_err(io::Error::from)?;
-        leases.push(Lease(file));
+        leases.push(session_lock::try_lock(
+            dir,
+            SessionLockName::Coverage(source),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        )?);
         let plan_path = dir.join(format!("{prefix}.stt-raw-plan.json"));
         if plan_path.exists() {
             let mut bytes = Vec::new();

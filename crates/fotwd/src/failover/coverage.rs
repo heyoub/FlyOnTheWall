@@ -11,6 +11,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use fotw_pipeline::replay::{ReplayReader, ReplaySource};
+use fotw_pipeline::session_lock::{self, SessionLock, SessionLockName};
 use fotw_stt::{Source, SttCapabilities, TranscriptSegment};
 use serde::{Deserialize, Serialize};
 
@@ -179,21 +180,16 @@ fn journal_path(dir: &Path, source: Source) -> PathBuf {
         Source::Mic => "mic.stt-coverage.jsonl",
     })
 }
-struct OwnerLock(File);
-impl Drop for OwnerLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-fn lock(path: &Path) -> io::Result<OwnerLock> {
-    let owner = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("jsonl.lock"))?;
-    owner.try_lock().map_err(io::Error::from)?;
-    Ok(OwnerLock(owner))
+fn lock(dir: &Path, source: Source) -> io::Result<SessionLock> {
+    session_lock::try_lock(
+        dir,
+        SessionLockName::Coverage(replay_source(source)),
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+    )
 }
 fn validate_engine(engine: &EngineDescriptor) -> io::Result<()> {
     if engine.provider.is_empty()
@@ -257,7 +253,7 @@ pub struct CoverageSnapshot {
 /// replay audio until pending transcription is resolved. Never call from an
 /// audio callback or async executor; the handoff worker owns blocking IO.
 pub struct CoverageJournal {
-    _owner: Option<OwnerLock>,
+    _owner: Option<SessionLock>,
     file: File,
     path: PathBuf,
     audio: ReplayReader,
@@ -304,7 +300,7 @@ impl CoverageJournal {
             fallback,
         };
         let path = journal_path(dir, source);
-        let owner = lock(&path)?;
+        let owner = lock(dir, source)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -382,7 +378,11 @@ impl CoverageJournal {
             return Err(invalid("candidate audio identity mismatch"));
         }
         let path = journal_path(dir, source);
-        let owner = if repair { Some(lock(&path)?) } else { None };
+        let owner = if repair {
+            Some(lock(dir, source)?)
+        } else {
+            None
+        };
         let file = OpenOptions::new().read(true).write(true).open(&path)?;
         let mut reader = BufReader::new(file.try_clone()?);
         let first = read_line(&mut reader)?;
@@ -441,7 +441,7 @@ impl CoverageJournal {
     }
 
     fn from_header(
-        owner: Option<OwnerLock>,
+        owner: Option<SessionLock>,
         file: File,
         path: PathBuf,
         audio: ReplayReader,
@@ -698,7 +698,7 @@ mod owner_release_tests {
             },
         )
         .unwrap();
-        let inherited = journal._owner.as_ref().unwrap().0.try_clone().unwrap();
+        let inherited = journal._owner.as_ref().unwrap().file().try_clone().unwrap();
         drop(journal);
         let recovered = CoverageJournal::open(dir.path(), "s", Source::System);
         assert!(

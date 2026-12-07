@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use fotw_pipeline::replay::{MAX_READ_SAMPLES, ReplayReader, ReplaySource, ReplayWriter};
+use fotw_pipeline::session_lock::{self, SessionLock, SessionLockName};
 use fotw_stt::local::{Chunk, EndpointConfig, Endpointer, LocalStreamConfig, segments_for};
 use fotw_stt::{
     DeepgramStream, DeepgramStreamConfig, Recognizer, RecognizerFactory, Source, StreamEvent,
@@ -332,14 +333,13 @@ struct NativeExit {
     done: Arc<AtomicBool>,
     notice: watch::Sender<bool>,
 }
-struct NativeLease(std::fs::File);
+struct NativeLease {
+    _lock: SessionLock,
+}
 impl NativeLease {
     fn acquire(dir: &Path, source: Source) -> std::io::Result<Self> {
-        let name = match source {
-            Source::System => "system",
-            Source::Mic => "mic",
-        };
-        let path = dir.join(format!("{name}.stt-native.lock"));
+        let name = SessionLockName::Native(self::source(source));
+        let path = session_lock::path(dir, name)?;
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if !meta.file_type().is_file() => {
                 return Err(std::io::Error::new(
@@ -357,14 +357,9 @@ impl NativeLease {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        let file = options.open(path)?;
-        file.try_lock().map_err(std::io::Error::from)?;
-        Ok(Self(file))
-    }
-}
-impl Drop for NativeLease {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
+        Ok(Self {
+            _lock: session_lock::try_lock(dir, name, &options)?,
+        })
     }
 }
 impl Drop for NativeExit {
