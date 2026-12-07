@@ -1091,15 +1091,27 @@ mod retirement_tests {
             Err(PromoteError::PendingTranscription { .. })
         ));
         drop(owner);
+        // A replay leg (a placeholder: the guard locks before it reads it)
+        // whose stream and journal locks another process holds in turn.
+        let replay = dir.join("system.stt16");
+        std::fs::write(&replay, b"")?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
-        let coverage = SessionLockName::Coverage(crate::replay::ReplaySource::System);
-        let journal = session_lock::try_lock(&dir, coverage, &options)?;
-        assert!(matches!(
-            retire(&dir, root.path()),
-            Err(PromoteError::PendingTranscription { .. })
-        ));
-        drop(journal);
+        for name in [
+            SessionLockName::Canonical(crate::replay::ReplaySource::System),
+            SessionLockName::Coverage(crate::replay::ReplaySource::System),
+        ] {
+            let held = session_lock::try_lock(&dir, name, &options)?;
+            assert!(crate::replay::retirement_guard(&dir, "verified")?.is_none());
+            assert!(matches!(
+                retire(&dir, root.path()),
+                Err(PromoteError::PendingTranscription { .. })
+            ));
+            drop(held);
+        }
+        // Unheld, the placeholder is read and refused as a stream instead.
+        assert!(crate::replay::retirement_guard(&dir, "verified").is_err());
+        std::fs::remove_file(&replay)?;
         retire(&dir, root.path())?;
         assert!(entries(&root.path().join("sessions")).is_empty());
         Ok(())
