@@ -1067,3 +1067,18 @@ fn an_indexed_legacy_capture_without_modern_clock_ownership_still_uses_its_saved
     assert_eq!(finished(&c, &f.meeting).phase, RecoveryPhase::Complete);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn a_capture_whose_lock_another_owner_holds_reads_as_busy_not_invalid() {
+    let f = fixture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = controller(&f, calls.clone());
+    let owner = fotw_pipeline::capture_clock::CaptureOwner::recover(&f.dir).unwrap();
+    assert_eq!(
+        c.read(&f.meeting).map(drop),
+        Err(fotw_web::speech_recovery::RecoveryError::Busy)
+    );
+    drop(owner);
+    assert!(c.read(&f.meeting).is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

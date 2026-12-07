@@ -191,7 +191,26 @@ pub(crate) fn save_plan(
 struct Candidate {
     writer: ReconstructionOwner,
     reader: ReplayReader,
-    _directory: tempfile::TempDir,
+    _directory: CandidateDir,
+}
+/// A reconstruction folder inside the session. Windows keeps its replay lock
+/// file beside it, inside the session, so remove that once the folder is gone.
+struct CandidateDir(Option<tempfile::TempDir>);
+impl CandidateDir {
+    fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .map_or(Path::new(""), tempfile::TempDir::path)
+    }
+}
+impl Drop for CandidateDir {
+    fn drop(&mut self) {
+        if let Some(directory) = self.0.take() {
+            let path = directory.path().to_owned();
+            drop(directory);
+            session_lock::remove_leftovers(&path);
+        }
+    }
 }
 
 /// Called only while the original capture lease is held. Preflight every
@@ -353,9 +372,11 @@ pub(crate) fn repair(dir: &Path, proof: &CaptureSnapshot, stop: &AtomicBool) -> 
         {
             return Err(invalid("raw reconstruction exceeds original capture clock"));
         }
-        let directory = tempfile::Builder::new()
-            .prefix(".stt-reconstruction-")
-            .tempdir_in(dir)?;
+        let directory = CandidateDir(Some(
+            tempfile::Builder::new()
+                .prefix(".stt-reconstruction-")
+                .tempdir_in(dir)?,
+        ));
         let mut output =
             ReplayWriter::create(directory.path(), session, source, plan.first_sample)?;
         let mut remaining = length;

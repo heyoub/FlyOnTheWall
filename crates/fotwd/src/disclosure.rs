@@ -34,9 +34,12 @@ fn sync_directory(dir: &Path) -> io::Result<()> {
 
 pub(crate) fn remove_capture(dir: &Path) -> io::Result<()> {
     match std::fs::remove_dir_all(dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => result?,
     }
+    // Windows keeps the capture's lock files beside its folder.
+    fotw_pipeline::session_lock::remove_leftovers(dir);
+    Ok(())
 }
 
 const PREFLIGHT: &str = "disclosure-preflight.json";

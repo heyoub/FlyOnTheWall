@@ -356,7 +356,7 @@ fn publish_claimed(
         .map_err(|e| e.to_string())?
         && !meeting_exists(db, meeting_id)?
     {
-        db.delete_meeting(meeting_id).map_err(|e| e.to_string())?;
+        delete_meeting(db, data_root, meeting_id)?;
         return Err("the meeting was deleted during archiving".into());
     }
     check_capture_alias(db, session_dir, meeting_id)?;
@@ -403,8 +403,7 @@ pub fn resume_promotions(db: &mut Db, data_root: &Path) -> Vec<Result<Promotion,
                     .meeting_was_deleted(&claim.meeting_id)
                     .map_err(|e| e.to_string())?
                 {
-                    db.delete_meeting(&claim.meeting_id)
-                        .map_err(|e| e.to_string())?;
+                    delete_meeting(db, data_root, &claim.meeting_id)?;
                     return Ok(None);
                 }
                 return Err("capture has no saved meeting; source retained for recovery".into());
@@ -557,7 +556,7 @@ pub fn sweep(
     let mut errors = Vec::new();
     if mode.deletes() {
         for id in &expired_meetings {
-            if let Err(error) = db.delete_meeting(id) {
+            if let Err(error) = delete_meeting(db, data_root, id) {
                 errors.push(format!("deleting expired meeting {id}: {error}"));
             }
         }
@@ -734,6 +733,17 @@ fn newest_write_ms(dir: &Path) -> Option<u64> {
         newest = Some(newest.map_or(ms, |n: u64| n.max(ms)));
     }
     newest
+}
+
+/// Delete a meeting, then any lock files Windows kept beside the capture
+/// folders the delete removed.
+fn delete_meeting(db: &mut Db, data_root: &Path, meeting_id: &str) -> Result<(), String> {
+    let deleted = db
+        .delete_meeting(meeting_id)
+        .map(drop)
+        .map_err(|e| e.to_string());
+    fotw_pipeline::session_lock::sweep_orphans(&sessions_dir(data_root));
+    deleted
 }
 
 /// `<root>/sessions`, the live session tree of §9.2.

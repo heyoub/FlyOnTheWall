@@ -523,6 +523,15 @@ fn startup_reconstructs_a_mapped_raw_suffix_without_replacing_committed_canonica
             137 * 16 + 48000,
             "recovery must reconstruct the missing mapped suffix"
         );
+        // Neither the reconstruction folder nor, on Windows, the lock file
+        // beside it is left in the session.
+        for entry in std::fs::read_dir(&f.dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".stt-reconstruction-"),
+                "{name:?}"
+            );
+        }
         assert!(
             std::fs::read(f.dir.join("system.stt16"))
                 .unwrap()

@@ -410,7 +410,11 @@ impl VerifiedRetirement<'_> {
             .map_err(io("retiring the session directory", self.dir))?;
         // The original path is now gone, so a new writer cannot resume there.
         // Release handles before unlinking for platforms that defer open-file deletion.
+        // On Windows each lock removes its own file as it is released.
+        let dir = self.dir;
         drop(self);
+        // Then any lock file a crashed holder left for this session.
+        crate::session_lock::remove_leftovers(dir);
         Ok((retired, freed))
     }
 }
@@ -979,7 +983,6 @@ mod retirement_tests {
         Ok(())
     }
 
-    #[cfg(windows)]
     #[test]
     fn startup_removes_lock_files_a_crash_left_beside_a_retired_session()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -987,10 +990,10 @@ mod retirement_tests {
         let dir = publish_fixture(root.path())?;
         let sessions = root.path().join("sessions");
         let (retired, _) = prepare_retirement(&dir, root.path(), None)?.rename()?;
-        // A process killed between the rename and its cleanup leaves the
-        // retired folder and every lock file it held.
+        // A Windows process killed between the rename and its cleanup leaves
+        // the retired folder and every lock file beside it.
         for name in SessionLockName::ALL {
-            std::fs::write(session_lock::path(&dir, name)?, b"")?;
+            std::fs::write(session_lock::beside(&dir, name)?, b"left")?;
         }
         assert_eq!(entries(&sessions).len(), 1 + SessionLockName::ALL.len());
         assert!(retired.is_dir());
@@ -1039,7 +1042,7 @@ mod retirement_tests {
             let _ = std::fs::remove_file(dir.join(name.file_name()));
         }
         let beside = sessions.join(format!("{id}.capture-owner.lock"));
-        std::fs::write(&beside, b"")?;
+        std::fs::write(&beside, b"left by a dead holder")?;
 
         let owner = crate::capture_clock::CaptureOwner::recover(&dir)?;
         assert!(matches!(
@@ -1047,10 +1050,58 @@ mod retirement_tests {
             Err(PromoteError::PendingTranscription { .. })
         ));
         drop(owner);
+        // Unix never uses the file beside the folder, but retiring the
+        // session removes it with the rest of the session.
         retire(&dir, root.path())?;
-        sweep_retired(&sessions);
-        // Unix neither uses nor removes Windows lock files.
-        assert_eq!(entries(&sessions), [beside]);
+        assert!(entries(&sessions).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_removes_a_lock_file_a_crashed_native_worker_left_for_the_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let dir = publish_fixture(root.path())?;
+        let sessions = root.path().join("sessions");
+        // Where Windows keeps the lease, as a worker killed while holding it
+        // leaves it.
+        let native = SessionLockName::Native(crate::replay::ReplaySource::Mic);
+        let left = session_lock::beside(&dir, native)?;
+        std::fs::write(&left, b"left by a dead holder")?;
+
+        retire(&dir, root.path())?;
+        // Without waiting for the next start's sweep.
+        assert!(!left.exists());
+        assert!(entries(&sessions).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_lock_is_reported_as_pending_transcription_not_as_an_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let dir = publish_fixture(root.path())?;
+        let owner = crate::capture_clock::CaptureOwner::recover(&dir)?;
+        assert_eq!(
+            wal::archive_owner(&dir).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(matches!(
+            retire(&dir, root.path()),
+            Err(PromoteError::PendingTranscription { .. })
+        ));
+        drop(owner);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        let coverage = SessionLockName::Coverage(crate::replay::ReplaySource::System);
+        let journal = session_lock::try_lock(&dir, coverage, &options)?;
+        assert!(matches!(
+            retire(&dir, root.path()),
+            Err(PromoteError::PendingTranscription { .. })
+        ));
+        drop(journal);
+        retire(&dir, root.path())?;
+        assert!(entries(&root.path().join("sessions")).is_empty());
         Ok(())
     }
 }

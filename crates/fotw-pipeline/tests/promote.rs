@@ -759,11 +759,10 @@ fn journal_growth_or_a_live_journal_owner_invalidates_retirement_even_after_proj
         fotw_pipeline::session_lock::SessionLockName::Coverage(ReplaySource::System),
     )
     .unwrap();
+    // The journal's lock file is still there from its earlier owner.
     let owner = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(false)
         .open(journal_lock)
         .unwrap();
     owner.try_lock().unwrap();

@@ -69,7 +69,8 @@ invented revision.
 
 Local Stop waits for inference publication under its bounded deadline. Data
 owners release before native destruction, allowing finished audio to be saved
-while cleanup remains visible. A separate per-source `stt-native.lock` stays
+while cleanup remains visible. A separate per-source `stt-native.lock` (beside
+the session folder on Windows; see Capture ownership below) stays
 held through actual native destruction, excluding overlapping restart. The
 recorder continues refusing a new recording while that native worker remains
 alive. A blocked constructor or inference call cannot be forcibly interrupted;
@@ -669,6 +670,21 @@ New WALs hold an exclusive `capture-owner.lock` for the writer's lifetime. A
 recovery reader must acquire that existing lease; age, a timeout, or a missing
 lease file never proves that a writer has stopped. A hard process kill releases
 the lease without requiring a Rust destructor.
+
+On macOS and Linux every session lock file (`capture-owner.lock`,
+`<source>.stt16.lock`, `<source>.stt-coverage.jsonl.lock`,
+`<source>.stt-native.lock`) is inside the session folder. Windows cannot rename
+a folder while a file inside it is open, and retirement renames a session while
+it holds that session's locks, so on Windows each lock is held on a file beside
+the folder, `<sessions>/<id>.<lock name>`, for example
+`<id>.capture-owner.lock` or `<id>.system.stt16.lock`. Windows still creates
+`capture-owner.lock` inside the folder as the evidence that the capture has a
+capture clock, but never holds it open; a lock file beside the folder is never
+treated as that evidence. Lock files beside a folder persist between holders,
+and their contents mean nothing. One is deleted only by a process that holds its
+lock after the session folder has gone: on release, by retirement, by meeting
+deletion, or by the startup sweep. `fotw_pipeline::session_lock` explains why
+that never lets two processes hold one lock.
 
 `capture-clock.json` records the original manifest identity/start/formats, an
 observed elapsed time and fsynced raw PCM byte counts. Both recording pumps
