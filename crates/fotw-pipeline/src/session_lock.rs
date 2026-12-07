@@ -44,10 +44,13 @@
 //!
 //! # Why two processes never both hold one lock
 //!
-//! Two holders would need two files at one name: a waiter still holding the
-//! old file after its name was unlinked, and a new file created at the name.
-//! Unlinking needs the folder gone and creating needs it present, so the
-//! folder would have to come back. Session ids are reserved with
+//! Opening with create is atomic, so until a name is first unlinked every
+//! acquirer opens the same file. Two holders would need two different files at
+//! one name: a waiter still holding the old file after its name was unlinked,
+//! and a new file created at the name afterwards. Unlinking needs the folder
+//! gone, and a holder sees the folder present after it has locked its file,
+//! which is later than that creation, so the folder would have to come back.
+//! Session ids are reserved with
 //! [`std::fs::create_dir`], which fails if the path exists, from
 //! `{ms}-{pid}-{serial}` names (`wal::reserve_session_dir`). A folder only
 //! leaves by being renamed to `<id>.retired`, which is then removed, or by

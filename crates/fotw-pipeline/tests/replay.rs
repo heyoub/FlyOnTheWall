@@ -3,18 +3,24 @@ use fotw_pipeline::replay::ReconstructionOwner;
 use fotw_pipeline::replay::{MAX_READ_SAMPLES, ReplayReader, ReplaySource, ReplayWriter};
 use std::path::PathBuf;
 
+/// A session folder inside a root of its own: Windows keeps a session's lock
+/// files beside its folder, so removing the root removes them too.
 struct Fixture(PathBuf);
 impl Fixture {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("fotw-replay-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
+        let root = std::env::temp_dir().join(format!("fotw-replay-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("session");
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
+    }
+    fn root(&self) -> &std::path::Path {
+        self.0.parent().unwrap()
     }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(self.root());
     }
 }
 
@@ -83,7 +89,8 @@ fn missing_source_publication_is_exclusive_cancellable_and_never_replaces_a_new_
 fn valid_restoration_preserves_old_proofs_and_creates_no_new_authority() {
     use std::sync::atomic::AtomicBool;
     for prior_proofs in [false, true] {
-        let root = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(temp.path()).unwrap();
         let private = tempfile::tempdir_in(root.path()).unwrap();
         let mut candidate = reconstruction_candidate(private.path(), &[1, 2, 3, 4, 5]);
         let mut proofs = Vec::new();
@@ -146,7 +153,8 @@ fn valid_restoration_preserves_old_proofs_and_creates_no_new_authority() {
 #[test]
 fn rebinding_a_private_candidate_path_cannot_publish_different_audio() {
     use std::sync::atomic::AtomicBool;
-    let root = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(temp.path()).unwrap();
     let private = tempfile::tempdir_in(root.path()).unwrap();
     let mut candidate = reconstruction_candidate(private.path(), &[1, 2, 3]);
     std::fs::rename(
@@ -209,7 +217,7 @@ fn a_prefix_projection_ack_never_authorizes_whole_source_retirement() {
 fn reconstructed_suffix_validation_preserves_prefix_ownership_and_torn_input_on_refusal() {
     use std::{io::Write, sync::atomic::AtomicBool};
     let fixture = Fixture::new("reconstructed-suffix");
-    let candidate = tempfile::tempdir().unwrap();
+    let candidate = tempfile::tempdir_in(fixture.root()).unwrap();
     let mut original = ReplayWriter::create(&fixture.0, "s", ReplaySource::System, 11).unwrap();
     original.append(&[1, 2, 3]).unwrap();
     original.sync().unwrap();

@@ -2,7 +2,9 @@ use fotw_pipeline::replay::{ReplaySource, ReplayWriter};
 
 #[test]
 fn original_input_keeps_the_existing_header_bytes() {
-    let dir = tempfile::tempdir().unwrap();
+    // Nested, because Windows keeps a session's lock files beside its folder.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let _owner = ReplayWriter::create(dir.path(), "fixture", ReplaySource::Mic, 0).unwrap();
     let bytes = std::fs::read(dir.path().join("mic.stt16")).unwrap();
     assert_eq!(&bytes[..8], b"FOTWRPL1");
@@ -15,7 +17,8 @@ fn original_input_keeps_the_existing_header_bytes() {
 
 #[test]
 fn processing_validation_refusal_precedes_torn_sample_repair() {
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let mut owner = ReplayWriter::create_with_processing(
         dir.path(),
         "fixture",

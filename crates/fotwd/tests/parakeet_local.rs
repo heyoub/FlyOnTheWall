@@ -70,7 +70,7 @@ async fn every_segment_records_parakeet_and_the_revision_the_helper_loaded() {
     let (engine, revision) = fotwd::speechd::prepare(&launch(), data_root.path())
         .await
         .unwrap();
-    let sessions = tempfile::tempdir().unwrap();
+    let (_root, sessions) = session_folder();
     let (stream, _) = FailoverStream::open_local(sessions.path(), config(engine, revision))
         .await
         .unwrap();
@@ -123,18 +123,19 @@ fn crashing_launch(marker: Option<&std::path::Path>) -> Launch {
     launch
 }
 
-/// Records `parts` back to back through Parakeet in `launch`'s helper.
+/// Records `parts` back to back through Parakeet in `launch`'s helper, into
+/// the session folder `sessions`.
 async fn record(
     launch: &Launch,
+    sessions: &std::path::Path,
     parts: &[Vec<i16>],
-) -> (FailoverStream, bool, tempfile::TempDir, Vec<i16>) {
+) -> (FailoverStream, bool, Vec<i16>) {
     let data_root = tempfile::tempdir().unwrap();
     install(data_root.path()).await;
     let (engine, revision) = fotwd::speechd::prepare(launch, data_root.path())
         .await
         .unwrap();
-    let sessions = tempfile::tempdir().unwrap();
-    let (stream, _) = FailoverStream::open_local(sessions.path(), config(engine, revision))
+    let (stream, _) = FailoverStream::open_local(sessions, config(engine, revision))
         .await
         .unwrap();
     let audio: Vec<i16> = parts.concat();
@@ -142,7 +143,15 @@ async fn record(
     let finished = tokio::time::timeout(Duration::from_secs(30), stream.finish())
         .await
         .expect("a failing helper never holds up the end of a recording");
-    (stream, finished, sessions, audio)
+    (stream, finished, audio)
+}
+
+/// A session folder inside a root of its own: Windows keeps a session's lock
+/// files beside its folder, so they go when the root does.
+fn session_folder() -> (tempfile::TempDir, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir_in(root.path()).unwrap();
+    (root, sessions)
 }
 
 fn retained(sessions: &std::path::Path, len: usize) -> Vec<i16> {
@@ -164,8 +173,10 @@ fn retained(sessions: &std::path::Path, len: usize) -> Vec<i16> {
 async fn a_helper_that_crashes_once_mid_meeting_loses_no_utterance() {
     let marker_dir = tempfile::tempdir().unwrap();
     let marker = marker_dir.path().join("crashed");
-    let (stream, finished, sessions, audio) = record(
+    let (_root, sessions) = session_folder();
+    let (stream, finished, audio) = record(
         &crashing_launch(Some(&marker)),
+        sessions.path(),
         &[utterance(), poisoned(), utterance()],
     )
     .await;
@@ -188,8 +199,10 @@ async fn a_helper_that_crashes_once_mid_meeting_loses_no_utterance() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_utterance_that_keeps_crashing_the_helper_is_a_gap_and_later_speech_is_transcribed() {
-    let (stream, finished, sessions, audio) = record(
+    let (_root, sessions) = session_folder();
+    let (stream, finished, audio) = record(
         &crashing_launch(None),
+        sessions.path(),
         &[utterance(), poisoned(), utterance()],
     )
     .await;
@@ -236,7 +249,7 @@ async fn a_helper_that_never_recovers_ends_transcription_promptly_and_keeps_the_
     let engine = fotw_stt::SpeechdEngine::prepare(client, "fake-crash")
         .await
         .unwrap();
-    let sessions = tempfile::tempdir().unwrap();
+    let (_root, sessions) = session_folder();
     // Each failed utterance is retried after a restart at least 2 s after the
     // last, so give the drain the production deadline.
     let mut config = config(std::sync::Arc::new(engine), "fake".into());

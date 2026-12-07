@@ -862,8 +862,10 @@ mod recovery_tests {
     #[tokio::test]
     async fn interrupted_parakeet_replay_matches_live_speech_and_keeps_the_gap() {
         let root = tempfile::tempdir().unwrap();
-        let baseline = tempfile::tempdir().unwrap();
-        let interrupted = tempfile::tempdir().unwrap();
+        // Nested, because Windows keeps a session's lock files beside its folder.
+        let temp = tempfile::tempdir().unwrap();
+        let baseline = tempfile::tempdir_in(temp.path()).unwrap();
+        let interrupted = tempfile::tempdir_in(temp.path()).unwrap();
         let launch = fake_launch();
         let model_root = root.path().to_owned();
         let installer = launch.clone();

@@ -295,7 +295,9 @@ async fn auth_handoff_replays_more_than_thirty_seconds_and_preserves_the_session
     );
     config.limits.speech_samples_without_final = 90 * 16_000;
     config.local_revision = Some("fixture-local-checksum".into());
-    let dir = tempfile::tempdir().unwrap();
+    // Nested, because Windows keeps a session's lock files beside its folder.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let (stream, mut events) = FailoverStream::open(dir.path(), config).await.unwrap();
     let header: serde_json::Value = serde_json::from_str(
         std::fs::read_to_string(dir.path().join("system.stt-coverage.jsonl"))
@@ -450,7 +452,8 @@ async fn stop_is_bounded_and_fences_a_native_result_that_returns_after_its_deadl
     );
     config.endpoint.hard_max_ms = 270;
     config.stop_timeout = Duration::from_millis(40);
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let (stream, mut events) = FailoverStream::open(dir.path(), config).await.unwrap();
     let pcm: Vec<i16> = (0..16_000)
         .map(|n| if (n / 480) % 2 == 0 { 1_000 } else { 8_000 })
@@ -560,7 +563,8 @@ async fn declared_audio_processing_requires_tagged_input_and_replays_exact_saved
     };
     use fotwd::failover::processing::{Descriptor, validate};
     let (cloud, _, server) = silent_provider().await;
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let mut config = FailoverConfig::new(cloud, Arc::new(Factory));
     config.processing = Some(Descriptor {
         backend: "fixture-aec".into(),
@@ -766,7 +770,8 @@ async fn worker_output_roundtrips_through_durable_stream_without_changing_origin
 async fn a_connected_provider_without_finals_demotes_for_speech_and_replays_the_whole_pending_interval()
  {
     let (cloud, _, server) = silent_provider().await;
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let (stream, mut events) =
         FailoverStream::open(dir.path(), FailoverConfig::new(cloud, Arc::new(Factory)))
             .await
@@ -799,7 +804,8 @@ async fn a_connected_provider_without_finals_demotes_for_speech_and_replays_the_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_minute_of_silence_stays_on_cloud_and_stop_accounts_for_the_quiet_tail() {
     let (cloud, received, server) = silent_provider().await;
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let (stream, mut events) =
         FailoverStream::open(dir.path(), FailoverConfig::new(cloud, Arc::new(Factory)))
             .await
@@ -1491,7 +1497,8 @@ async fn truncated_provider_replay_cannot_acknowledge_an_untranscribed_prefix() 
     .with_endpoint(DeepgramEndpoint::loopback(port))
     .with_backoff(fotw_stt::BackoffPolicy::fast());
     cloud.replay_window_ms = 1_000;
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let (stream, mut events) =
         FailoverStream::open(dir.path(), FailoverConfig::new(cloud, Arc::new(Factory)))
             .await

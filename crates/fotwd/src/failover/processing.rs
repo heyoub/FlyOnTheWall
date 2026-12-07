@@ -339,7 +339,9 @@ mod tests {
     }
     #[test]
     fn malformed_oversized_or_rebound_declarations_never_rewrite_audio() {
-        let dir = tempfile::tempdir().unwrap();
+        // Nested, because Windows keeps a session's lock files beside its folder.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(temp.path()).unwrap();
         let _audio = ReplayWriter::create_with_processing(
             dir.path(),
             "fixture",
@@ -378,7 +380,8 @@ mod tests {
     }
     #[test]
     fn processed_and_raw_intervals_bind_exact_pcm_identity_and_source_clock() {
-        let dir = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(temp.path()).unwrap();
         let mut audio = ReplayWriter::create_with_processing(
             dir.path(),
             "fixture",
@@ -423,7 +426,8 @@ mod tests {
     }
     #[test]
     fn invalid_or_partial_metadata_cannot_certify_audio_and_never_rewrites_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(temp.path()).unwrap();
         let mut audio = ReplayWriter::create_with_processing(
             dir.path(),
             "fixture",

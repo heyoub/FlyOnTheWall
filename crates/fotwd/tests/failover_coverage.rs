@@ -40,7 +40,9 @@ fn audio(dir: &std::path::Path, source: ReplaySource, anchor: u64) -> ReplayWrit
 fn projection_snapshot_keeps_all_epochs_without_taking_native_worker_ownership_or_repairing_its_tail()
  {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    // Nested, because Windows keeps a session's lock files beside its folder.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let _audio = audio(dir.path(), ReplaySource::System, 0);
     let mut journal = CoverageJournal::create(
         dir.path(),
@@ -82,7 +84,8 @@ fn projection_snapshot_keeps_all_epochs_without_taking_native_worker_ownership_o
 
 #[test]
 fn handoff_keeps_committed_text_and_replays_uncommitted_audio_after_a_crash() {
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let _audio = audio(dir.path(), ReplaySource::System, 137 * 16);
     let cloud = engine("deepgram", "nova-3");
     let mut journal = CoverageJournal::create(dir.path(), "s", Source::System, cloud).unwrap();
@@ -137,7 +140,8 @@ fn handoff_keeps_committed_text_and_replays_uncommitted_audio_after_a_crash() {
 
 #[test]
 fn rejects_holes_replacements_unsaved_audio_and_wrong_provider_identity() {
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let _audio = audio(dir.path(), ReplaySource::System, 0);
     let mut journal = CoverageJournal::create(
         dir.path(),
@@ -172,7 +176,8 @@ fn rejects_holes_replacements_unsaved_audio_and_wrong_provider_identity() {
 
 #[test]
 fn each_source_has_its_own_clock_epoch_and_pending_interval() {
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let _system = audio(dir.path(), ReplaySource::System, 0);
     let _mic = audio(dir.path(), ReplaySource::Mic, 771 * 16);
     let mut system = CoverageJournal::create(
@@ -200,7 +205,8 @@ fn each_source_has_its_own_clock_epoch_and_pending_interval() {
 #[test]
 fn recovery_repairs_only_an_incomplete_last_record_and_refuses_complete_corruption() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let _audio = audio(dir.path(), ReplaySource::System, 0);
     let mut journal = CoverageJournal::create(
         dir.path(),
@@ -236,7 +242,8 @@ fn recovery_repairs_only_an_incomplete_last_record_and_refuses_complete_corrupti
 
 #[test]
 fn invalid_word_offsets_and_nonfinite_confidence_cannot_enter_a_durable_receipt() {
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let _audio = audio(dir.path(), ReplaySource::System, 0);
     let mut journal = CoverageJournal::create(
         dir.path(),
@@ -262,7 +269,8 @@ fn invalid_word_offsets_and_nonfinite_confidence_cannot_enter_a_durable_receipt(
 
 #[test]
 fn oversized_receipts_do_not_change_the_log_and_a_bounded_retry_can_succeed() {
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let _audio = audio(dir.path(), ReplaySource::System, 0);
     let mut journal = CoverageJournal::create(
         dir.path(),

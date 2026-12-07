@@ -1182,11 +1182,13 @@ mod owner_release_tests {
 
     #[test]
     fn releasing_an_owner_unlocks_even_if_a_spawned_child_still_holds_a_duplicate_descriptor() {
-        let dir = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir().join(format!(
             "fotw-replay-inherited-owner-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+        // Nested, because Windows keeps a session's lock files beside its folder.
+        let dir = root.join("session");
         std::fs::create_dir_all(&dir).unwrap();
         let writer = ReplayWriter::create(&dir, "fixture", ReplaySource::System, 0).unwrap();
         // A concurrent process spawn can inherit the open file description
@@ -1201,6 +1203,6 @@ mod owner_release_tests {
         );
         drop(resumed);
         drop(inherited);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

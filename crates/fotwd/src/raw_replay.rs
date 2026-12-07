@@ -24,7 +24,9 @@ mod compatibility {
             replay::{ReplaySource, ReplayWriter},
             wal::TrackFormat,
         };
-        let dir = tempfile::tempdir().unwrap();
+        // Nested, because Windows keeps a session's lock files beside its folder.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(temp.path()).unwrap();
         let _audio = ReplayWriter::create_with_processing(
             dir.path(),
             "fixture",
@@ -50,7 +52,8 @@ mod compatibility {
             replay::{ReplaySource, ReplayWriter},
             wal::TrackFormat,
         };
-        let dir = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(temp.path()).unwrap();
         let _audio = ReplayWriter::create(dir.path(), "fixture", ReplaySource::Mic, 0).unwrap();
         std::fs::write(
             dir.path().join("mic.stt-processing.jsonl"),

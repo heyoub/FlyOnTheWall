@@ -10,7 +10,9 @@ use held_local::{TIMEOUT, held_after_more_input};
 /// model started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_written_during_inference_before_stop_is_still_transcribed() {
-    let dir = tempfile::tempdir().unwrap();
+    // Nested, because Windows keeps a session's lock files beside its folder.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let (stream, release, audio) = held_after_more_input(dir.path()).await;
     let stream = Arc::new(stream);
     let stopping = tokio::spawn({

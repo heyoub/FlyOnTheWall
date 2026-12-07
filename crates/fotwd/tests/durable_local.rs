@@ -105,7 +105,9 @@ fn resume(local: Arc<dyn RecognizerFactory>) -> LocalResumeConfig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_local_inference_can_restart_exact_input_with_no_cloud_plan() {
-    let dir = tempfile::tempdir().unwrap();
+    // Nested, because Windows keeps a session's lock files beside its folder.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let (stream, _) = FailoverStream::open_local(dir.path(), config(factory(true)))
         .await
         .unwrap();
@@ -147,7 +149,8 @@ async fn completed_data_releases_file_leases_while_native_cleanup_still_excludes
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let _release = Release(release.clone());
     let entered = Arc::new(AtomicBool::new(false));
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let model = Arc::new(Factory {
         fail: false,
         block_drop: Some(release.clone()),
@@ -228,7 +231,8 @@ async fn blocked_local_initialization_keeps_input_and_cannot_infer_after_the_sto
         entered: entered.clone(),
         inferred: inferred.clone(),
     });
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let mut cfg = config(local);
     cfg.stop_timeout = Duration::from_millis(30);
     let (stream, _) = tokio::time::timeout(
@@ -274,7 +278,8 @@ async fn blocked_local_initialization_keeps_input_and_cannot_infer_after_the_sto
 /// leave the source to a restart rather than complete it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_dropped_during_inference_without_stop_ends_the_worker() {
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(temp.path()).unwrap();
     let (stream, release, audio) = held_after_more_input(dir.path()).await;
     let status = stream.status_reader();
     drop(stream);

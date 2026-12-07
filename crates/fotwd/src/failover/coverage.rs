@@ -682,7 +682,9 @@ mod owner_release_tests {
 
     #[test]
     fn a_duplicate_descriptor_does_not_retain_departed_journal_ownership() {
-        let dir = tempfile::tempdir().unwrap();
+        // Nested, because Windows keeps a session's lock files beside its folder.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(temp.path()).unwrap();
         let _audio =
             fotw_pipeline::replay::ReplayWriter::create(dir.path(), "s", ReplaySource::System, 0)
                 .unwrap();

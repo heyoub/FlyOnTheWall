@@ -55,7 +55,9 @@ async fn healthy_cloud_only_stream_survives_the_fallback_speech_budget_and_accep
     .with_endpoint(DeepgramEndpoint::loopback(port));
     let mut config = CloudSourceConfig::new(cloud);
     config.stop_timeout = Duration::from_secs(2);
-    let root = tempfile::tempdir().unwrap();
+    // Nested, because Windows keeps a session's lock files beside its folder.
+    let temp = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(temp.path()).unwrap();
     let (stream, mut events) = FailoverStream::open_cloud(root.path(), config)
         .await
         .unwrap();
@@ -125,7 +127,8 @@ async fn rejected_cloud_credentials_retain_processed_input_without_an_implicit_l
             .await
             .unwrap();
     });
-    let root = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(temp.path()).unwrap();
     let cloud = DeepgramStreamConfig::new(
         "fixture-not-a-key",
         fotw_stt::deepgram::DeepgramConfig::new("fixture", Source::Mic),
@@ -201,7 +204,8 @@ async fn cloud_only_stop_still_ends_its_settle_window_with_unconfirmed_input_ret
     let mut config = CloudSourceConfig::new(cloud);
     config.cloud_settle = Duration::from_millis(20);
     config.stop_timeout = Duration::from_secs(1);
-    let root = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(temp.path()).unwrap();
     let (stream, mut events) = FailoverStream::open_cloud(root.path(), config)
         .await
         .unwrap();
