@@ -27,7 +27,11 @@
 //!
 //! Lock files persist. A name is unlinked only by a process that holds the lock
 //! on the file it opened at that name *and* has seen the session folder gone
-//! (`symlink_metadata` reports `NotFound`):
+//! (`symlink_metadata` reports `NotFound`). The unlink is by name, so a
+//! releaser or sweeper can remove a newer file at that name that it does not
+//! hold: one an acquirer created after the folder went. That is harmless. The
+//! folder never comes back, so the newer file's opener sees it gone once it has
+//! locked, and is refused too; no lock on that file ever guards anything.
 //!
 //! - acquire: the folder must exist, then open the name (creating it), lock it,
 //!   and look at the folder again. If it has gone, remove the name, unlock, and
@@ -77,12 +81,14 @@
 //!   While the folder exists the next acquirer locks that file. Once the
 //!   folder is gone the retirer's cleanup or the next startup sweep removes it.
 //!
-//! On NTFS a deleted name disappears while other handles to the file are still
-//! open. On filesystems that keep a deleted name until its last handle closes
-//! (FAT, exFAT, some network shares), opening that name meanwhile fails with
-//! `PermissionDenied`. Here that can only happen to a name whose folder has
-//! gone, so an acquirer that fails to open checks the folder again and reports
-//! `NotFound`. This behavior on such filesystems has not been tested.
+//! Nothing depends on an unlinked name disappearing while another handle still
+//! has the file open. The Windows tests (on NTFS) show only that such a name
+//! no longer reports as existing and that the handle's holder is refused.
+//! Filesystems that keep a deleted name until its last handle closes (FAT,
+//! exFAT, some network shares) make opening it fail with `PermissionDenied`
+//! meanwhile. That can only happen to a name whose folder has gone, so an
+//! acquirer that fails to open checks the folder again and reports `NotFound`.
+//! This has not been tested on such filesystems.
 //!
 //! None of this is about surviving power loss: these files carry no data, and a
 //! lock is released when the process holding it exits.
@@ -152,7 +158,10 @@ pub fn path(dir: &Path, name: SessionLockName) -> io::Result<PathBuf> {
 /// Where Windows keeps `name`'s lock file for `dir`: beside the folder, named
 /// after it.
 pub(crate) fn beside(dir: &Path, name: SessionLockName) -> io::Result<PathBuf> {
-    // Lexical only: this gives `.` or `..` a name without touching the disk.
+    // `absolute` never touches the disk. On Windows it resolves `.` and `..`
+    // (a verbatim `\\?\` path is returned as given), so they still name a
+    // folder. On Unix it keeps `..`, and a path ending in one has no name and
+    // is refused below.
     let dir = std::path::absolute(dir)?;
     let (Some(parent), Some(id)) = (dir.parent(), dir.file_name()) else {
         return Err(io::Error::new(
