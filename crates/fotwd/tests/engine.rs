@@ -51,6 +51,14 @@ fn cli_settings(binary: &str, acknowledged: bool) -> SummarizeSettings {
     }
 }
 
+/// Resolution needs an existing executable, but these tests never run it.
+fn executable_fixture() -> String {
+    std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
 // -------------------------------------------------------------- resolution
 
 #[test]
@@ -64,7 +72,7 @@ fn an_api_key_always_wins() {
     let mut db = db();
     // Even with the CLI fully enabled, the key is the explicit configuration
     // and keeps today's behavior byte-for-byte.
-    write_settings(&mut db, &cli_settings("/bin/echo", true));
+    write_settings(&mut db, &cli_settings(&executable_fixture(), true));
 
     match resolve_engine(&store_with_anthropic_key(), &db) {
         Some(Engine::Anthropic { .. }) => {}
@@ -75,14 +83,12 @@ fn an_api_key_always_wins() {
 #[test]
 fn the_cli_serves_when_enabled_and_acknowledged_and_present() {
     let mut db = db();
-    // /bin/echo exists on every machine this test runs on; the resolver only
-    // asks whether the configured binary is executable, not whether it is
-    // really the claude CLI — that is the invocation's job to discover.
-    write_settings(&mut db, &cli_settings("/bin/echo", true));
+    let executable = executable_fixture();
+    write_settings(&mut db, &cli_settings(&executable, true));
 
     match resolve_engine(&InMemoryKeyStore::new(), &db) {
         Some(Engine::ClaudeCli { binary, .. }) => {
-            assert_eq!(binary, std::path::PathBuf::from("/bin/echo"));
+            assert_eq!(binary, std::path::PathBuf::from(&executable));
         }
         other => panic!("expected the CLI engine, got {other:?}"),
     }
@@ -94,7 +100,7 @@ fn the_cli_serves_when_enabled_and_acknowledged_and_present() {
 #[test]
 fn an_unacknowledged_cli_is_no_engine() {
     let mut db = db();
-    write_settings(&mut db, &cli_settings("/bin/echo", false));
+    write_settings(&mut db, &cli_settings(&executable_fixture(), false));
     assert!(resolve_engine(&InMemoryKeyStore::new(), &db).is_none());
 }
 
@@ -426,9 +432,10 @@ fn an_engine_row_naming_a_dead_claude_never_becomes_a_spawnable_engine() {
 /// stub is safe by construction and must stay allowed — several already do.
 #[test]
 fn a_configured_path_that_exists_is_never_guarded() {
+    let executable = executable_fixture();
     assert_eq!(
-        resolve_binary("/bin/echo").as_deref(),
-        Some(std::path::Path::new("/bin/echo"))
+        resolve_binary(&executable).as_deref(),
+        Some(std::path::Path::new(&executable))
     );
 }
 
@@ -485,7 +492,7 @@ fn nothing_configured_is_a_different_answer_from_configured_but_missing() {
 #[test]
 fn an_unacknowledged_cli_reports_as_nothing_configured() {
     let mut db = db();
-    write_settings(&mut db, &cli_settings("/bin/echo", false));
+    write_settings(&mut db, &cli_settings(&executable_fixture(), false));
     assert!(matches!(
         resolve_engine_detailed(&InMemoryKeyStore::new(), &db),
         EngineResolution::NoneConfigured
@@ -495,10 +502,11 @@ fn an_unacknowledged_cli_reports_as_nothing_configured() {
 #[test]
 fn a_resolvable_cli_reports_the_engine_it_resolved() {
     let mut db = db();
-    write_settings(&mut db, &cli_settings("/bin/echo", true));
+    let executable = executable_fixture();
+    write_settings(&mut db, &cli_settings(&executable, true));
     match resolve_engine_detailed(&InMemoryKeyStore::new(), &db) {
         EngineResolution::Engine(Engine::ClaudeCli { binary, .. }) => {
-            assert_eq!(binary, std::path::PathBuf::from("/bin/echo"));
+            assert_eq!(binary, std::path::PathBuf::from(&executable));
         }
         other => panic!("expected the CLI engine, got {other:?}"),
     }
