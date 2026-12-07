@@ -96,6 +96,84 @@ fn startup_never_republishes_deleted_audio_from_leftover_session_files() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Every owner the session had took its lock and let go, so on Windows each
+/// left its lock file beside the session folder.
+fn release_every_lock(dir: &Path) {
+    use fotw_pipeline::session_lock::{self, SessionLockName};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    for name in SessionLockName::ALL {
+        drop(session_lock::try_lock(dir, name, &options).unwrap());
+        assert!(session_lock::path(dir, name).unwrap().is_file(), "{name:?}");
+    }
+}
+
+/// Whatever the sessions folder still holds under the session's id.
+fn left_for(dir: &Path) -> Vec<std::ffi::OsString> {
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    std::fs::read_dir(dir.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(id))
+        .collect()
+}
+
+#[test]
+fn finishing_an_interrupted_delete_leaves_no_lock_file_for_the_capture() {
+    let root = tmpdir("deleted-capture-locks");
+    let mut db = db_at(&root);
+    let dir = finished_session(&root);
+    let meeting = db
+        .meetings()
+        .create(NewMeeting::new("fixture", "UTC"))
+        .unwrap();
+    fotw_pipeline::promote::claim(&dir, &meeting, NOW).unwrap();
+    let snapshot: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (
+                path.file_name().unwrap().to_owned(),
+                std::fs::read(&path).unwrap(),
+            )
+        })
+        .collect();
+    db.delete_meeting(&meeting).unwrap();
+    // Interrupted after the tombstone committed, as above, and the capture's
+    // owners have come and gone.
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in snapshot {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    release_every_lock(&dir);
+
+    let _ = retention::resume_promotions(&mut db, &root);
+    assert!(!dir.exists());
+    assert!(left_for(&dir).is_empty(), "{:?}", left_for(&dir));
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_expired_meeting_leaves_no_lock_file_for_its_capture() {
+    let root = tmpdir("expired-capture-locks");
+    let mut db = db_at(&root);
+    let mut meeting = NewMeeting::new("fixture", "UTC");
+    meeting.delete_after_ms = Some(NOW as i64);
+    let id = db.meetings().create(meeting).unwrap();
+    let dir = finished_session(&root);
+    fotw_pipeline::promote::claim(&dir, &id, NOW).unwrap();
+    release_every_lock(&dir);
+
+    let report = retention::sweep(&mut db, &root, NOW, SweepMode::Apply).unwrap();
+    assert_eq!(report.expired_meetings, std::slice::from_ref(&id));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!dir.exists());
+    assert!(left_for(&dir).is_empty(), "{:?}", left_for(&dir));
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn a_missing_meeting_without_a_delete_tombstone_keeps_its_recoverable_source() {
     let root = tmpdir("missing-meeting-claim");

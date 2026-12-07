@@ -556,9 +556,13 @@ pub fn sweep(
     let mut errors = Vec::new();
     if mode.deletes() {
         for id in &expired_meetings {
-            if let Err(error) = delete_meeting(db, data_root, id) {
+            if let Err(error) = db.delete_meeting(id) {
                 errors.push(format!("deleting expired meeting {id}: {error}"));
             }
+        }
+        if !expired_meetings.is_empty() {
+            // Once for the batch: lock files Windows kept beside the deleted captures.
+            fotw_pipeline::session_lock::sweep_orphans(&sessions_dir(data_root));
         }
     }
     let meetings = inventory(db, data_root)?;

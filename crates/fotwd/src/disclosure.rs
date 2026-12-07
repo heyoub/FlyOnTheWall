@@ -103,3 +103,39 @@ impl Preflight {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use fotw_pipeline::session_lock::{self, SessionLockName};
+
+    #[test]
+    fn discarding_a_capture_leaves_no_lock_file_where_it_was() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let mut wal = fotw_pipeline::wal::SessionWal::create(&sessions, 16_000, 1).unwrap();
+        wal.write_system(&[0.25; 1_600]).unwrap();
+        wal.write_mic(&[0.5; 1_600]).unwrap();
+        let dir = wal.finalize().unwrap();
+        let id = dir.file_name().unwrap().to_str().unwrap().to_owned();
+        // Every owner the capture had took its lock and let go, so on Windows
+        // each left a lock file beside the folder.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        for name in SessionLockName::ALL {
+            drop(session_lock::try_lock(&dir, name, &options).unwrap());
+            assert!(
+                session_lock::path(&dir, name).unwrap().is_file(),
+                "{name:?}"
+            );
+        }
+
+        super::remove_capture(&dir).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(&id))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}

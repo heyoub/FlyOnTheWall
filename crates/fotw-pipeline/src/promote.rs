@@ -972,11 +972,15 @@ mod retirement_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let dir = publish_fixture(root.path())?;
-        // A native worker that once held its lease and let go.
-        let native = SessionLockName::Native(crate::replay::ReplaySource::System);
+        // Every owner the session ever had (the capture, each leg's stream and
+        // journal, a native worker) once held its lock and let go, so on
+        // Windows each left its lock file beside the folder.
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
-        drop(session_lock::try_lock(&dir, native, &options)?);
+        for name in SessionLockName::ALL {
+            drop(session_lock::try_lock(&dir, name, &options)?);
+            assert!(session_lock::path(&dir, name)?.is_file(), "{name:?}");
+        }
 
         retire(&dir, root.path())?;
         assert!(entries(&root.path().join("sessions")).is_empty());
@@ -1112,8 +1116,9 @@ mod retirement_tests {
         // Unheld, the placeholder is read and refused as a stream instead.
         assert!(crate::replay::retirement_guard(&dir, "verified").is_err());
         std::fs::remove_file(&replay)?;
+        // Once nobody holds them, the same locks no longer stand in the way.
         retire(&dir, root.path())?;
-        assert!(entries(&root.path().join("sessions")).is_empty());
+        assert!(!dir.exists());
         Ok(())
     }
 }
